@@ -1,0 +1,177 @@
+// Included in namespace mega. AIV1 specializes in moving pages, AIV0 owns the
+// complete softmax state. Their independent programs share no UB or GM scratch.
+// Two score buffers, two probability buffers, masks, sink, two stats,
+// two PV buffers and one online state. UB offsets in bytes.
+constexpr unsigned V_MASK = 24576, V_SINK = 25600, V_STATS = 26624;
+constexpr unsigned V_RESULT = 28672, V_STATE = V_RESULT + 2*16*D*4;
+constexpr unsigned DONE_PAIR = 7, FILLED = 8, RELEASED = 11;
+static_assert(L1KV + 3*KV_BYTES <= 512*1024);
+static_assert(V_STATE + 4*16*(D+STAT) <= 128*1024);
+
+// Each ready or release event has exactly one producer and one consumer.
+// Keep event ids immediate even for the three-slot modulo ring.
+template<bool Send, bool OnCube>
+__aicore__ inline void ring_event(unsigned slot) {
+    constexpr unsigned base = (OnCube ? BANK : 0) + (Send == OnCube ? RELEASED : FILLED);
+    if constexpr (Send) {
+        constexpr auto role_pipe = OnCube ? PIPE_FIX : PIPE_MTE3;
+        if (!slot) asc_sync_intra_arrive(role_pipe, base);
+        else if (slot==1) asc_sync_intra_arrive(role_pipe, base+1);
+        else asc_sync_intra_arrive(role_pipe, base+2);
+    } else {
+        constexpr auto role_pipe = OnCube ? PIPE_MTE1 : PIPE_MTE2;
+        if (!slot) asc_sync_intra_wait(role_pipe, base);
+        else if (slot==1) asc_sync_intra_wait(role_pipe, base+1);
+        else asc_sync_intra_wait(role_pipe, base+2);
+    }
+}
+
+template<unsigned Depth>
+__aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* window,
+                                  __gm__ bfloat16_t* zero, __gm__ int32_t* slots,
+                                  unsigned cmp_rows, unsigned win_rows, unsigned count) {
+    auto* ids = BUF(__ubuf__, int32_t, 0);
+    auto* rows = BUF(__ubuf__, bfloat16_t, 1024);
+    constexpr unsigned Stripe = 16;
+    // All masked rows reuse a single UB zero vector for the entire query.
+    auto* padding = BUF(__ubuf__, bfloat16_t, 1024+Stripe*D*2);
+    asc_copy_gm2ub_align(padding,zero,D*2);
+    for (unsigned i=0; i<count; ++i) {
+        const unsigned buf = i % Depth;
+        if (i>=Depth) ring_event<false,false>(buf);
+        auto* bank = i==1 ? window : cmp;
+        const unsigned bound = i==1 ? win_rows : cmp_rows;
+        asc_copy_gm2ub_align(ids, slots+i*N, N*sizeof(int32_t));
+        FENCE(PIPE_MTE2, PIPE_S);
+        for (unsigned base=0; base<N; base+=Stripe) {
+            // Coalesce consecutive physical rows within each 16 KiB stripe.
+            for (unsigned j=0; j<Stripe;) {
+                const unsigned id = static_cast<unsigned>(ids[base+j]);
+                unsigned run=1;
+                if (id<bound) {
+                    while (j+run<Stripe && id+run<bound &&
+                           static_cast<unsigned>(ids[base+j+run])==id+run) ++run;
+                    asc_copy_gm2ub_align(rows+j*D,bank+static_cast<uint64_t>(id)*D,run*D*2);
+                }
+                j+=run;
+            }
+            FENCE(PIPE_MTE2, PIPE_MTE3);
+            // Row-major BF16 to NZ. Destination jumps 128 rows per 16 columns.
+            for (unsigned j=0; j<Stripe; ++j) {
+                unsigned off=L1KV+buf*KV_BYTES+(base+j)*32;
+                auto* src=static_cast<unsigned>(ids[base+j])<bound ? rows+j*D : padding;
+                asc_copy_ub2l1(BUF(__cbuf__,void,off),src,D/16,1,0,N-1);
+            }
+            FENCE(PIPE_MTE3, PIPE_MTE2);
+        }
+        ring_event<true,false>(buf);
+    }
+}
+
+template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
+__aicore__ inline void score_tile(unsigned tile,unsigned) {
+    const unsigned buf = tile%Depth;
+    ring_event<false,true>(buf);
+    qk_math<0,Slot,1+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),Slot*8192);
+}
+
+template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
+__aicore__ inline void value_tile(unsigned tile,unsigned count) {
+    const unsigned buf = tile%Depth;
+    pv_math<0,Slot,3+Slot,5+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),
+                                 V_RESULT+Slot*Rows*D*4);
+    // Only grant a credit if another tile will reuse the slot.
+    if (tile+Depth<count) ring_event<true,true>(buf);
+}
+
+__simd_vf__ inline void slot_mask(__ubuf__ int32_t* ids,__ubuf__ float* valid,int32_t size) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t end = asc_duplicate_scalar(size, all);
+    vector_int32_t low = asc_duplicate_scalar(int32_t(-1), all);
+    vector_float one=asc_duplicate_scalar(1.f,all),zero=asc_duplicate_scalar(0.f,all);
+    for (uint16_t j=0;j<N;j+=VEC) {
+        vector_int32_t x=asc_loadalign(ids+j);
+        vector_float live=asc_select(one,zero,asc_lt(low,x,all));
+        asc_storealign(valid+j,asc_select(live,zero,asc_lt(x,end,all)),all);
+    }
+}
+
+template<unsigned Rows>
+struct VectorContext {
+    __gm__ int32_t* ids;
+    unsigned cmp_rows;
+    unsigned win_rows;
+    float scale;
+
+    template<unsigned Slot>
+    __aicore__ inline void normalize(unsigned tile,unsigned) {
+        auto* idx=BUF(__ubuf__,int32_t,V_MASK+512);
+        auto* mask=BUF(__ubuf__,float,V_MASK);
+        auto* p=BUF(__ubuf__,bfloat16_t,16384+Slot*4096);
+        auto* stats=BUF(__ubuf__,float,V_STATS+Slot*1024);
+        // Keep the id staging area live through slot_mask.
+        asc_copy_gm2ub_align(idx,ids+tile*N,N*sizeof(int32_t));
+        FENCE(PIPE_MTE2,PIPE_V);
+        slot_mask(idx,mask,static_cast<int32_t>(tile==1 ? win_rows : cmp_rows));
+        asc_sync_pipe(PIPE_V);
+        asc_sync_intra_wait(PIPE_V,1+Slot);
+        probabilities<Rows>(BUF(__ubuf__,float,Slot*8192),mask,p,stats,scale);
+        FENCE(PIPE_V,PIPE_MTE3);
+        for (unsigned h=0; h<Rows; ++h) {
+            asc_copy_ub2l1(BUF(__cbuf__,void,L1P+Slot*PROB_BYTES+h*32),p+h*N,8,1,0,15);
+        }
+        asc_sync_intra_arrive(PIPE_MTE3,3+Slot);
+        FENCE(PIPE_V,PIPE_MTE2);
+    }
+
+    template<unsigned Slot>
+    __aicore__ inline void accumulate(unsigned tile,unsigned count) {
+        auto* value=BUF(__ubuf__,float,V_RESULT+Slot*Rows*D*4);
+        auto* stats=BUF(__ubuf__,float,V_STATS+Slot*1024);
+        auto* state=BUF(__ubuf__,float,V_STATE);
+        auto* sink=BUF(__ubuf__,float,V_SINK);
+        asc_sync_intra_wait(PIPE_V,5+Slot);
+        if (!tile) merge<true,false,Rows>(state,value,stats,sink);
+        else if (tile+1==count) merge<false,true,Rows>(state,value,stats,sink);
+        else merge<false,false,Rows>(state,value,stats,sink);
+        asc_sync_pipe(PIPE_V);
+    }
+};
+
+#include "plans.inc"
+
+template<class Plan, unsigned Rows>
+__global__ __mix__(1,2) __schedmode__(1) void paged(
+    __gm__ bfloat16_t* q, __gm__ bfloat16_t* cmp, __gm__ bfloat16_t* win, __gm__ int32_t* slots,
+    __gm__ float* sink, __gm__ bfloat16_t* zero, __gm__ float* out, unsigned groups, unsigned count,
+    unsigned cmp_rows,unsigned win_rows,float scale) {
+    asc_init();
+    const unsigned team=static_cast<unsigned>(block_idx);
+    auto* selected=slots+static_cast<uint64_t>(team/groups)*count*N;
+    if ASC_IS_AIC {
+        load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,Rows,16);
+        FENCE(PIPE_MTE2,PIPE_MTE1);
+        for (unsigned i=0; i<count; i+=2) {
+            Plan::template issue<Rows>(i,count);
+            if constexpr (Plan::drain) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
+        }
+    }
+    if ASC_IS_AIV {
+        if (asc_get_sub_block_id()==0) {
+            VectorContext<Rows> v{selected,cmp_rows,win_rows,scale};
+            asc_copy_gm2ub_align(BUF(__ubuf__,float,V_SINK),sink+(team%groups)*Rows,Rows*4);
+            for (unsigned i=0; i<count; i+=2) {
+                Plan::consume(v,i,count);
+                if constexpr (Plan::drain) {
+                    FENCE(PIPE_V,PIPE_MTE3);
+                    asc_sync_intra_arrive(PIPE_MTE3,DONE_PAIR);
+                }
+            }
+            FENCE(PIPE_V,PIPE_MTE3);
+            asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,V_STATE),Rows*D*4);
+        } else {
+            stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,count);
+        }
+    }
+    asc_sync_pipe(PIPE_ALL);
+}
