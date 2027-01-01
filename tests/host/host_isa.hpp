@@ -52,7 +52,7 @@ enum class asc_dual_dst_mode { DUAL_DST_DISABLE };
 enum class asc_unit_flag_mode { ENABLE_UPDATE, ENABLE_KEEP };
 enum class asc_quant_mode { NoQuant };
 enum class asc_relu_pre_mode { NONE };
-inline thread_local unsigned block_idx;
+inline thread_local unsigned block_idx, block_num;
 
 namespace host {
 inline void check(bool ok) {
@@ -134,6 +134,7 @@ inline void asc_sync_wait(int a, int b, int id) { local_event(a, b, id, false); 
 inline void asc_sync_intra_arrive(int, unsigned id) { host::event(id, true); }
 inline void asc_sync_intra_wait(int, unsigned id) { host::event(id, false); }
 inline unsigned asc_get_sub_block_id() { return host::role - 1; }
+inline int64_t asc_get_block_num() { return block_num; }
 inline void asc_set_gm2l1_nz_para(uint64_t config) { host::pitch = config >> 32; }
 inline void asc_set_l0c_copy_nz_para(int, int, int) {}
 inline void asc_copy_gm2l1_nd2nz(uint16_t* dst, uint16_t* src, unsigned stride, asc_load_l2_cache_mode,

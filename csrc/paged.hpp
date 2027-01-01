@@ -140,38 +140,57 @@ struct VectorContext {
 
 #include "plans.inc"
 
+// Team boundary rendezvous. A block may serve several teams in sequence when
+// teams exceeds the co-resident 1C2V block limit. Drain all pipes of this role,
+// then have AIC wait for both AIVs and acknowledge them, so L1/UB/L0 slots are
+// free before the next team writes them. Event ids 14/15 are unused by plans.
+__aicore__ inline void team_boundary() {
+    asc_sync_pipe(PIPE_ALL);
+    if ASC_IS_AIC {
+        asc_sync_intra_wait(PIPE_S, 14);
+        asc_sync_intra_wait(PIPE_S, 14 + BANK);
+        asc_sync_intra_arrive(PIPE_S, 15);
+        asc_sync_intra_arrive(PIPE_S, 15 + BANK);
+    } else {
+        asc_sync_intra_arrive(PIPE_S, 14);
+        asc_sync_intra_wait(PIPE_S, 15);
+    }
+}
+
 template<class Plan, unsigned Rows>
 __global__ __mix__(1,2) __schedmode__(1) void paged(
     __gm__ bfloat16_t* q, __gm__ bfloat16_t* cmp, __gm__ bfloat16_t* win, __gm__ int32_t* slots,
-    __gm__ float* sink, __gm__ bfloat16_t* zero, __gm__ float* out, unsigned groups, unsigned count,
-    unsigned cmp_rows,unsigned win_rows,float scale) {
+    __gm__ float* sink, __gm__ bfloat16_t* zero, __gm__ float* out, unsigned teams, unsigned groups,
+    unsigned count, unsigned cmp_rows,unsigned win_rows,float scale) {
     asc_init();
-    const unsigned team=static_cast<unsigned>(block_idx);
-    auto* selected=slots+static_cast<uint64_t>(team/groups)*count*N;
-    if ASC_IS_AIC {
-        load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,Rows,16);
-        FENCE(PIPE_MTE2,PIPE_MTE1);
-        for (unsigned i=0; i<count; i+=2) {
-            Plan::template issue<Rows>(i,count);
-            if constexpr (Plan::drain) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
-        }
-    }
-    if ASC_IS_AIV {
-        if (asc_get_sub_block_id()==0) {
-            VectorContext<Rows> v{selected,cmp_rows,win_rows,scale};
-            asc_copy_gm2ub_align(BUF(__ubuf__,float,V_SINK),sink+(team%groups)*Rows,Rows*4);
+    const unsigned grid=static_cast<unsigned>(block_num);
+    for (unsigned team=static_cast<unsigned>(block_idx); team<teams; team+=grid) {
+        auto* selected=slots+static_cast<uint64_t>(team/groups)*count*N;
+        if ASC_IS_AIC {
+            load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,Rows,16);
+            FENCE(PIPE_MTE2,PIPE_MTE1);
             for (unsigned i=0; i<count; i+=2) {
-                Plan::consume(v,i,count);
-                if constexpr (Plan::drain) {
-                    FENCE(PIPE_V,PIPE_MTE3);
-                    asc_sync_intra_arrive(PIPE_MTE3,DONE_PAIR);
-                }
+                Plan::template issue<Rows>(i,count);
+                if constexpr (Plan::drain) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
             }
-            FENCE(PIPE_V,PIPE_MTE3);
-            asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,V_STATE),Rows*D*4);
-        } else {
-            stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,count);
         }
+        if ASC_IS_AIV {
+            if (asc_get_sub_block_id()==0) {
+                VectorContext<Rows> v{selected,cmp_rows,win_rows,scale};
+                asc_copy_gm2ub_align(BUF(__ubuf__,float,V_SINK),sink+(team%groups)*Rows,Rows*4);
+                for (unsigned i=0; i<count; i+=2) {
+                    Plan::consume(v,i,count);
+                    if constexpr (Plan::drain) {
+                        FENCE(PIPE_V,PIPE_MTE3);
+                        asc_sync_intra_arrive(PIPE_MTE3,DONE_PAIR);
+                    }
+                }
+                FENCE(PIPE_V,PIPE_MTE3);
+                asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,V_STATE),Rows*D*4);
+            } else {
+                stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,count);
+            }
+        }
+        team_boundary();
     }
-    asc_sync_pipe(PIPE_ALL);
 }

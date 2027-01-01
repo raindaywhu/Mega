@@ -13,6 +13,21 @@ DEFAULT_SCALE = DIM**-0.5
 MAX_ROUNDS = 1024
 
 
+def resident_block_limit(props):
+    """Max co-resident 1C2V blocks for a __mix__(1,2) launch.
+
+    Each block needs one cube core and two vector cores. The runtime does not
+    wave-schedule a __schedmode__(1) mix launch, so launching more blocks than
+    this stalls the task until it times out (aicore timeout / no available
+    cores). Returns None when the properties do not expose core counts.
+    """
+    cube = getattr(props, "cube_core_num", None)
+    vector = getattr(props, "vector_core_num", None)
+    if cube is None or vector is None:
+        return None
+    return min(int(cube), int(vector) // 2)
+
+
 def pack_selected(selected, valid):
     """Selected rows [T,S,512] in paired tiles. Positive mask means visible."""
     if (
@@ -173,7 +188,7 @@ def tiled_reference(q, kv, mask, sink, scale=DEFAULT_SCALE, *, serial_dot=False)
 
 
 class _Binding:
-    def bind(self, tensors, dtypes, scale, host_test, library, group_heads=HEADS):
+    def bind(self, tensors, dtypes, scale, host_test, library, group_heads=HEADS, persistent=False):
         q = tensors[0]
         if q.ndim != 3 or q.shape[-1] != DIM or q.shape[1] % group_heads or not q.shape[1]:
             raise ValueError(f"Q must be [T,H,512], H a positive multiple of {group_heads}")
@@ -205,6 +220,21 @@ class _Binding:
                 raise ValueError("set the active NPU device before binding")
             if any(torch_npu.get_npu_format(x) not in (0, 2) for x in tensors):
                 raise ValueError("only dense ND/NCHW storage supported")
+            props = torch.npu.get_device_properties(self.device.index)
+            limit = resident_block_limit(props)
+            if persistent:
+                self.blocks = self.teams if limit is None else min(self.teams, limit)
+            else:
+                self.blocks = self.teams
+                if limit is not None and self.teams > limit:
+                    raise ValueError(
+                        f"teams={self.teams} (tokens x head groups) exceeds the {limit} co-resident "
+                        f"1C2V blocks of {getattr(props, 'name', 'this NPU')}; this launch cannot "
+                        "schedule more blocks than cores, so reduce tokens or raise group_heads"
+                    )
+        else:
+            # Two simulated clusters exercise the persistent team loop on CPU.
+            self.blocks = min(self.teams, 2) if persistent else self.teams
         self.host_test = host_test
         self.stream = None if host_test else torch.npu.current_stream().npu_stream
         self.inputs = tensors
@@ -267,12 +297,13 @@ class PagedAttention(_Binding):
             host_test,
             library,
             group_heads,
+            True,
         )
         self.launch = self.lib.mega_paged
         self.launch.restype = ctypes.c_int
         self.launch.argtypes = (
             [ctypes.c_void_p] * 7
-            + [ctypes.c_uint] * 5
+            + [ctypes.c_uint] * 6
             + [ctypes.c_float]
             + [ctypes.c_uint] * 3
             + [ctypes.c_void_p]
@@ -280,6 +311,7 @@ class PagedAttention(_Binding):
         self.arguments = (
             *self.pointers,
             self.teams,
+            self.blocks,
             self.groups,
             slots.shape[1] // TILE,
             compressed.numel() // DIM,
