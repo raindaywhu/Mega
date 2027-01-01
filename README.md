@@ -4,6 +4,8 @@
 
 第一版把已选压缩 KV 和滑窗 KV 的分页取数、QK、掩码、Softmax、PV、跨块在线合并和 attention sink 放进一次 `__mix__(1,2)` 启动。每组 AIC、AIV0、AIV1 执行不同程序。离线生成器固定发射顺序和缓冲复用，设备按请求读取实际物理行号。多请求并行时，重点比较同一份 KV 服务 8、16 或 32 头的代价。
 
+**调度原则**　优先避免竞争。同一 AIC 或 AIV 在同一时段只承担一项计算，复用资源按依赖分时交接。不同角色之间按 tile 流水。用 `python plans/generate.py --check --show-roles` 查看每个角色的发射顺序，参见[独占与分时复用](docs/DETAILED_DESIGN.md#独占与分时复用)。
+
 **当前阶段**　[第四轮 950DT 板测](docs/round4.md)中，B64、H64、TopK512 的 BF16 核心为 137.67 µs。此值不含分页索引转换和量化解包，尚无同口径原生 QSMLA 实测。本分支包含[尾块修复](docs/validation.md#尾块专项回归)及原生和 Mega 的配对测试。主机功能验证通过，待 950DT 验证。
 
 **量化边界**　沿用社区按算子选精度的方式。CANN 路径读取滑窗 MXFP8、压缩 MXFP4，均带 BF16 scale。当前 `mega_packed` 用独立设备操作解包并调用原 BF16 核心，计入输出转 BF16 的时间。片上融合解包、Indexer／TopK、投影、跨层执行和服务引擎注册尚待实现。
