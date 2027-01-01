@@ -310,51 +310,80 @@ class PagedAttention(_Binding):
                 or not 1 <= bank.numel() // stride <= 2**31 - 1
             ):
                 raise ValueError("need BF16 PA_BBND or packed MXFP pages with one shared head")
-        if _packed(compressed) or _packed(swa):
-            if not host_test:
-                raise ValueError("packed MXFP pages are host-reference only until the native kernel")
+        packed_in = _packed(compressed) or _packed(swa)
+        if packed_in and not (_packed(compressed) and _packed(swa)):
+            raise ValueError("both paged banks must be packed MXFP rows")
+        native_packed = packed_in and not host_test
+        if packed_in and host_test:
             from .quant import dequant_pages
 
-            compressed = (
-                dequant_pages(compressed, compressed.shape[3]) if _packed(compressed) else compressed
-            )
-            swa = dequant_pages(swa, swa.shape[3]) if _packed(swa) else swa
+            compressed = dequant_pages(compressed, compressed.shape[3])
+            swa = dequant_pages(swa, swa.shape[3])
         self.pad = q.new_zeros((DIM,))
         self.bind(
             (q, compressed, swa, slots, sink, self.pad),
-            (torch.bfloat16, torch.bfloat16, torch.bfloat16, torch.int32, torch.float32, torch.bfloat16),
+            (torch.bfloat16, torch.uint8 if native_packed else torch.bfloat16,
+             torch.uint8 if native_packed else torch.bfloat16, torch.int32, torch.float32,
+             torch.bfloat16),
             scale,
             host_test,
             library,
             group_heads,
             True,
         )
-        self.launch = self.lib.mega_paged
-        self.launch.restype = ctypes.c_int
-        self.launch.argtypes = (
-            [ctypes.c_void_p] * 7
-            + [ctypes.c_uint] * 6
-            + [ctypes.c_float]
-            + [ctypes.c_uint] * 3
-            + [ctypes.c_void_p]
-        )
-        self.arguments = (
-            *self.pointers,
-            self.teams,
-            self.blocks,
-            self.groups,
-            slots.shape[1] // TILE,
-            compressed.numel() // DIM,
-            swa.numel() // DIM,
-            self.scale,
-        )
+        self.packed_widths = None
+        if native_packed:
+            self.launch = self.lib.mega_paged_q
+            self.launch.restype = ctypes.c_int
+            self.launch.argtypes = (
+                [ctypes.c_void_p] * 7
+                + [ctypes.c_uint] * 6
+                + [ctypes.c_float]
+                + [ctypes.c_uint] * 5
+                + [ctypes.c_void_p]
+            )
+            self.packed_widths = (compressed.shape[3], swa.shape[3])
+            self.arguments = (
+                *self.pointers,
+                self.teams,
+                self.blocks,
+                self.groups,
+                slots.shape[1] // TILE,
+                compressed.numel() // compressed.shape[3],
+                swa.numel() // swa.shape[3],
+                self.scale,
+            )
+        else:
+            self.launch = self.lib.mega_paged
+            self.launch.restype = ctypes.c_int
+            self.launch.argtypes = (
+                [ctypes.c_void_p] * 7
+                + [ctypes.c_uint] * 6
+                + [ctypes.c_float]
+                + [ctypes.c_uint] * 3
+                + [ctypes.c_void_p]
+            )
+            self.arguments = (
+                *self.pointers,
+                self.teams,
+                self.blocks,
+                self.groups,
+                slots.shape[1] // TILE,
+                compressed.numel() // DIM,
+                swa.numel() // DIM,
+                self.scale,
+            )
 
     def enqueue(self, plan="lookahead", *, repeat=1):
         """One submission by default. Native repetition is for measurement only."""
         self.check()
         if type(repeat) is not int or not 1 <= repeat <= 10000:
             raise ValueError("repeat must be in [1, 10000]")
-        rc = self.launch(*self.arguments, self.plans.index(plan), self.group_heads, repeat, self.stream)
+        if self.packed_widths is None:
+            rc = self.launch(*self.arguments, self.plans.index(plan), self.group_heads, repeat, self.stream)
+        else:
+            rc = self.launch(*self.arguments, self.plans.index(plan), self.group_heads,
+                             *self.packed_widths, repeat, self.stream)
         if rc:
             raise RuntimeError(f"mega_paged rc={rc}: 1 arguments, 2 host protocol, 3 leftover event")
         return self.out

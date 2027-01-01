@@ -142,6 +142,179 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
     asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
 }
 
+#ifndef MEGA_HOST_TEST
+__aicore__ inline float packed_bf2f(uint16_t b) {
+    union { uint32_t u; float f; } x;
+    x.u = static_cast<uint32_t>(b) << 16;
+    return x.f;
+}
+__simd_vf__ inline void decode_fp8_row_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ float* sp,
+                                          __ubuf__ bfloat16_t* d) {
+    uint32_t n8 = 256, n32 = 64, n16 = 128;
+    vector_bool m8 = asc_update_mask_b8(n8);
+    vector_bool m32 = asc_update_mask_b32(n32);
+    vector_bool m16 = asc_update_mask_b16(n16);
+    vector_int16_t idx = asc_arange(static_cast<int16_t>(0));
+    vector_int16_t one, zero;
+    asc_duplicate_scalar(one, static_cast<int16_t>(1), m16);
+    asc_duplicate_scalar(zero, static_cast<int16_t>(0), m16);
+    vector_bool even = asc_eq(asc_and(idx, one, m16), zero, m16);
+    for (unsigned c = 0; c < 2; ++c) {
+        vector_fp8_e4m3fn_t x = asc_loadalign(p + c * 256);
+        vector_float q0 = asc_e4m32float(x, m8, ASC_DISPERSE_FIRST_QUARTER);
+        vector_float q1 = asc_e4m32float(x, m8, ASC_DISPERSE_SECOND_QUARTER);
+        vector_float q2 = asc_e4m32float(x, m8, ASC_DISPERSE_THIRD_QUARTER);
+        vector_float q3 = asc_e4m32float(x, m8, ASC_DISPERSE_FOURTH_QUARTER);
+        vector_float a0, a1, b0, b1;
+        asc_intlv(a0, a1, q0, q2);
+        asc_intlv(b0, b1, q1, q3);
+        vector_float s0 = asc_loadalign(sp + c * 128);
+        vector_float s1 = asc_loadalign(sp + c * 128 + 64);
+        a0 = asc_mul(a0, s0, m32);
+        b0 = asc_mul(b0, s0, m32);
+        a1 = asc_mul(a1, s1, m32);
+        b1 = asc_mul(b1, s1, m32);
+        vector_bfloat16_t ya0 = asc_float2bfloat16_rn(a0, m32, ASC_POSITION_EVEN);
+        vector_bfloat16_t yb0 = asc_float2bfloat16_rn(b0, m32, ASC_POSITION_ODD);
+        vector_bfloat16_t ya1 = asc_float2bfloat16_rn(a1, m32, ASC_POSITION_EVEN);
+        vector_bfloat16_t yb1 = asc_float2bfloat16_rn(b1, m32, ASC_POSITION_ODD);
+        asc_storealign(d + c * 256, asc_select(ya0, yb0, even), m16);
+        asc_storealign(d + c * 256 + 128, asc_select(ya1, yb1, even), m16);
+    }
+}
+__simd_vf__ inline void decode_fp4_row_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ float* sp,
+                                          __ubuf__ bfloat16_t* d) {
+    uint32_t n8 = 256, n16 = 128, n32 = 64;
+    vector_bool m8 = asc_update_mask_b8(n8);
+    vector_bool m16 = asc_update_mask_b16(n16);
+    vector_bool m32 = asc_update_mask_b32(n32);
+    vector_int16_t idx = asc_arange(static_cast<int16_t>(0));
+    vector_int16_t one, zero;
+    asc_duplicate_scalar(one, static_cast<int16_t>(1), m16);
+    asc_duplicate_scalar(zero, static_cast<int16_t>(0), m16);
+    vector_bool even = asc_eq(asc_and(idx, one, m16), zero, m16);
+    vector_fp4x2_e2m1_t x = asc_loadalign(p);
+    vector_bfloat16_t q0 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FIRST_QUARTER);
+    vector_bfloat16_t q1 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_SECOND_QUARTER);
+    vector_bfloat16_t q2 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_THIRD_QUARTER);
+    vector_bfloat16_t q3 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FOURTH_QUARTER);
+    vector_float s = asc_loadalign(sp);
+    vector_float e0 = asc_mul(asc_bfloat162float(q0, m16, ASC_POSITION_EVEN), s, m32);
+    vector_float o0 = asc_mul(asc_bfloat162float(q0, m16, ASC_POSITION_ODD), s, m32);
+    vector_float e1 = asc_mul(asc_bfloat162float(q1, m16, ASC_POSITION_EVEN), s, m32);
+    vector_float o1 = asc_mul(asc_bfloat162float(q1, m16, ASC_POSITION_ODD), s, m32);
+    vector_float e2 = asc_mul(asc_bfloat162float(q2, m16, ASC_POSITION_EVEN), s, m32);
+    vector_float o2 = asc_mul(asc_bfloat162float(q2, m16, ASC_POSITION_ODD), s, m32);
+    vector_float e3 = asc_mul(asc_bfloat162float(q3, m16, ASC_POSITION_EVEN), s, m32);
+    vector_float o3 = asc_mul(asc_bfloat162float(q3, m16, ASC_POSITION_ODD), s, m32);
+    vector_float ea0, ea1, eb0, eb1, oa0, oa1, ob0, ob1;
+    asc_intlv(ea0, ea1, e0, e2);
+    asc_intlv(eb0, eb1, e1, e3);
+    asc_intlv(oa0, oa1, o0, o2);
+    asc_intlv(ob0, ob1, o1, o3);
+    vector_float xs[4], ys[4];
+    asc_intlv(xs[0], xs[1], ea0, eb0);
+    asc_intlv(xs[2], xs[3], ea1, eb1);
+    asc_intlv(ys[0], ys[1], oa0, ob0);
+    asc_intlv(ys[2], ys[3], oa1, ob1);
+    for (unsigned b = 0; b < 4; ++b) {
+        vector_bfloat16_t ya = asc_float2bfloat16_rn(xs[b], m32, ASC_POSITION_EVEN);
+        vector_bfloat16_t yb = asc_float2bfloat16_rn(ys[b], m32, ASC_POSITION_ODD);
+        asc_storealign(d + b * 128, asc_select(ya, yb, even), m16);
+    }
+}
+
+// Packed MXFP cache staging: ids -> packed-row gather -> SIMD decode -> NZ
+// panel in UB -> one 2 KiB-burst write per 64-row half into the L1 ring slot.
+// Sequential halves reuse one 64-row row-major buffer; UB fits all regions.
+template<unsigned Depth>
+__aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* window,
+                                          __gm__ uint8_t* zero, __gm__ int32_t* slots,
+                                          unsigned cmp_rows, unsigned win_rows, unsigned count,
+                                          unsigned cmp_width, unsigned win_width) {
+    constexpr unsigned Half = N / 2;
+    constexpr unsigned Packed = 0, Scales = 34816, Rows = 100352, Nz = 165888;
+    constexpr unsigned IdTiles = 8, IdBase = 231424;
+    static_assert(Packed + Half * 544 <= Scales);
+    static_assert(Scales + Half * 256 * 4 <= Rows);
+    static_assert(Rows + Half * D * 2 <= Nz && Nz + Half * D * 2 <= IdBase);
+    static_assert(IdBase + IdTiles * N * 4 <= 253952);
+    auto* ids = BUF(__ubuf__, int32_t, IdBase);
+    unsigned chunk = 0;
+    for (; chunk < count; chunk += IdTiles) {
+        const unsigned n = count - chunk > IdTiles ? IdTiles : count - chunk;
+        asc_copy_gm2ub_align(ids, slots + static_cast<uint64_t>(chunk) * N, n * N * sizeof(int32_t));
+        FENCE(PIPE_MTE2, PIPE_S);
+        for (unsigned i = chunk; i < chunk + n; ++i) {
+            const unsigned buf = i % Depth;
+            if (i >= Depth) ring_event<false, false>(buf);
+            auto* bank = i == 1 ? window : cmp;
+            const unsigned bound = i == 1 ? win_rows : cmp_rows;
+            const unsigned width = i == 1 ? win_width : cmp_width;
+            const unsigned idoff = (i - chunk) * N;
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned base = h * Half;
+                auto* packed = BUF(__ubuf__, uint8_t, Packed);
+                auto* scales = BUF(__ubuf__, float, Scales);
+                auto* rows = BUF(__ubuf__, bfloat16_t, Rows);
+                auto* nz = BUF(__ubuf__, uint8_t, Nz);
+                if (i > 0 || h > 0) asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
+                for (unsigned j = 0; j < Half; ++j) {
+                    const unsigned id = static_cast<unsigned>(ids[idoff + base + j]);
+                    const bool ok = id < bound;
+                    __gm__ uint8_t* src = ok ? bank + static_cast<uint64_t>(id) * width : zero;
+                    asc_copy_gm2ub_align(packed + j * width, src, width);
+                }
+                asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                if (width == 544) {
+                    for (unsigned r = 0; r < Half; ++r) {
+                        auto* row = packed + r * 544u;
+                        for (unsigned g = 0; g < 16; ++g) {
+                            const float sc = packed_bf2f(static_cast<uint16_t>(row[512 + 2 * g]) |
+                                                         (static_cast<uint16_t>(row[512 + 2 * g + 1]) << 8));
+                            for (unsigned k = 0; k < 16; ++k) scales[r * 256 + g * 16 + k] = sc;
+                        }
+                    }
+                    asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
+                    asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
+                    for (unsigned r = 0; r < Half; ++r)
+                        decode_fp8_row_vf(reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(packed + r * 544u),
+                                          scales + r * 256, rows + r * 512u);
+                } else {
+                    for (unsigned r = 0; r < Half; ++r) {
+                        auto* row = packed + r * 320u;
+                        for (unsigned g = 0; g < 32; ++g) {
+                            const float sc = packed_bf2f(static_cast<uint16_t>(row[256 + 2 * g]) |
+                                                         (static_cast<uint16_t>(row[256 + 2 * g + 1]) << 8));
+                            scales[r * 64 + g * 2] = sc;
+                            scales[r * 64 + g * 2 + 1] = sc;
+                        }
+                    }
+                    asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
+                    asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
+                    for (unsigned r = 0; r < Half; ++r)
+                        decode_fp4_row_vf(reinterpret_cast<__ubuf__ fp4x2_e2m1_t*>(packed + r * 320u),
+                                          scales + r * 64, rows + r * 512u);
+                }
+                asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID2);
+                for (unsigned b = 0; b < D / 16; ++b)
+                    asc_copy_ub2ub(nz + b * Half * 32, reinterpret_cast<__ubuf__ uint8_t*>(rows) + b * 32,
+                                   Half, 1, D / 16 - 1, 0);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_copy_ub2l1(BUF(__cbuf__, void, L1KV + buf * KV_BYTES + base * 32),
+                               BUF(__ubuf__, void, Nz), D / 16, Half, 0, N - Half);
+                asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            }
+            ring_event<true, false>(buf);
+        }
+    }
+    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
+}
+#endif
+
 template<unsigned Slot, unsigned Parity>
 __aicore__ constexpr unsigned dual_prod() {
     if constexpr (Slot == 0) return Parity ? 6 : 5;
@@ -450,12 +623,14 @@ __aicore__ inline void team_boundary() {
     }
 }
 
-template<class Plan, unsigned Rows>
+template<class Plan, unsigned Rows, bool Packed = false>
 __global__ __mix__(1,2) __schedmode__(1) void paged(
     __gm__ bfloat16_t* q, __gm__ bfloat16_t* cmp, __gm__ bfloat16_t* win, __gm__ int32_t* slots,
     __gm__ float* sink, __gm__ bfloat16_t* zero, __gm__ float* out, unsigned teams, unsigned groups,
-    unsigned count, unsigned cmp_rows,unsigned win_rows,float scale) {
+    unsigned count, unsigned cmp_rows,unsigned win_rows,float scale,
+    unsigned cmp_width=0, unsigned win_width=0) {
     asc_init();
+    if constexpr (!Packed) { (void)cmp_width; (void)win_width; }
     constexpr bool Dual = Rows == 64;
     constexpr unsigned G = Dual ? Rows / 2 : Rows;
     constexpr unsigned M = G < 16 ? 16 : G;
@@ -537,7 +712,16 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
                 const bool tail_live=flag[0]>0.f;
 #endif
                 const unsigned active=tail_live ? count : count-1;
-                stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,active);
+                if constexpr (!Packed) {
+                    stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,active);
+                } else {
+#ifndef MEGA_HOST_TEST
+                    stage_pages_packed<Plan::depth>(
+                        reinterpret_cast<__gm__ uint8_t*>(cmp),reinterpret_cast<__gm__ uint8_t*>(win),
+                        reinterpret_cast<__gm__ uint8_t*>(zero),selected,cmp_rows,win_rows,active,
+                        cmp_width,win_width);
+#endif
+                }
             }
         }
         team_boundary();
