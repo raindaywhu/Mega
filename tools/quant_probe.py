@@ -9,7 +9,7 @@ import torch_npu  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from mega.quant import quantize_rows, unpack_rows
+from mega.quant import materialize_packed, quantize_rows, unpack_rows
 
 
 def main():
@@ -39,6 +39,26 @@ def main():
         print(f"width {width} bit_equal={torch.equal(got, ref)} maxdiff={diff}")
         if not torch.equal(got, ref):
             raise AssertionError(f"width {width} mismatch")
+    lib.quant_gather_launch.restype = ctypes.c_int
+    lib.quant_gather_launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint] * 5 + [ctypes.c_void_p]
+    g = torch.Generator().manual_seed(11)
+    slots = torch.randint(-3, 20, (1, 256), generator=g, dtype=torch.int32)
+    for width in (320, 544):
+        cp = quantize_rows(torch.randn(16, 512, generator=g).bfloat16(), width).view(4, 4, 1, width)
+        wp = quantize_rows(torch.randn(8, 512, generator=g).bfloat16(), width).view(2, 4, 1, width)
+        ref_kv, _ = materialize_packed(cp, wp, slots)
+        out = torch.empty((1, 256, 512), dtype=torch.uint16, device="npu")
+        cp_n, wp_n, sl_n = cp.npu(), wp.npu(), slots.npu()
+        rc = lib.quant_gather_launch(
+            cp_n.data_ptr(), wp_n.data_ptr(), sl_n.data_ptr(), out.data_ptr(),
+            1, 256, 16, 8, width, stream,
+        )
+        assert rc == 0
+        torch.npu.synchronize()
+        got = out.cpu().view(torch.bfloat16)
+        print(f"gather width {width} bit_equal={torch.equal(got, ref_kv)} maxdiff={(got.float()-ref_kv.float()).abs().max().item()}")
+        if not torch.equal(got, ref_kv):
+            raise AssertionError(f"gather width {width} mismatch")
     print("DONE")
 
 
