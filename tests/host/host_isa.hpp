@@ -63,7 +63,7 @@ inline void check(bool ok) {
         throw std::runtime_error("invalid host ISA operation");
 }
 struct Team {
-    alignas(64) uint8_t ub[2][128 * 1024]{}, l1[512 * 1024]{}, a[65536]{}, b[65536]{}, c[131072]{};
+    alignas(64) uint8_t ub[2][253952]{}, l1[512 * 1024]{}, a[65536]{}, b[65536]{}, c[262144]{};
     bool flags[2][32]{};
     bool local[3][PIPE_ALL][PIPE_ALL][8]{};
     std::mutex lock;
@@ -148,11 +148,12 @@ inline void asc_copy_gm2l1_nd2nz(uint16_t* dst, uint16_t* src, unsigned stride, 
             dst[host::nz(r, c, host::pitch)] = src[r * stride / 2 + c];
 }
 inline void asc_copy_l12l0a(uint16_t* a, uint16_t* src, unsigned row, unsigned k0, int m, int k, int stride,
-                            int) {
-    host::check(row == 0 && m == 1 && k == 8 && stride == 1);
-    for (int i = 0; i < 16; ++i)
+                            int dst_stride) {
+    host::check(row == 0 && (m == 1 || m == 2) && k == 8 && stride == m && dst_stride == m);
+    const unsigned rows = static_cast<unsigned>(m) * 16;
+    for (unsigned i = 0; i < rows; ++i)
         for (int j = 0; j < 128; ++j)
-            a[i * 128 + j] = src[host::nz(i, k0 * 16 + j, 16)];
+            a[i * 128 + j] = src[host::nz(i, k0 * 16 + j, rows)];
 }
 template <bool PV>
 inline void load_b(uint16_t* b, uint16_t* src, int row, int k0, int n, int k, int stride, int) {

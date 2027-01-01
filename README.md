@@ -46,4 +46,6 @@ op = PagedAttention(q, compressed, swa, slots, sinks, scale=softmax_scale, group
 out = op.enqueue("lookahead")
 ```
 
+`group_heads` 可选 8、16 或 32；32 要求头数能被 32 整除，在 950DT 上会把每个请求的 team 数再减半（见 `docs/round3.md`）。
+
 绑定后保持对象和缓冲区存活，在同一设备和流上原位更新输入。下一次启动会覆盖返回的 FP32 输出。默认方案只用于初始调试，生产选型需要按真实并发量和时延预算测试。页表解析位于该启动之前。所有性能表均须注明是否包含这一段开销。

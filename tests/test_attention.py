@@ -211,8 +211,11 @@ def test_group_reuse_and_empty_compressed():
     assert kwargs["slots"][1].ge(0).sum().item() == 17
     with pytest.raises(ValueError):
         b.enqueue(repeat=0)
+    c = PagedAttention(**kwargs, host_test=True, group_heads=32)
+    assert c.teams == b.teams // 2 == 2
+    assert torch.equal(first, c.enqueue("pingpong"))
     with pytest.raises(ValueError):
-        PagedAttention(**kwargs, host_test=True, group_heads=32)
+        PagedAttention(**kwargs, host_test=True, group_heads=12)
     with pytest.raises(ValueError):
         PagedAttention(**synthetic(1, 8, 2, 1), host_test=True, group_heads=16)
 

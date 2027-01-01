@@ -2,11 +2,19 @@
 // complete softmax state. Their independent programs share no UB or GM scratch.
 // Two score buffers, two probability buffers, masks, sink, two stats,
 // two PV buffers and one online state. UB offsets in bytes.
-constexpr unsigned V_MASK = 24576, V_SINK = 25600, V_STATS = 26624;
-constexpr unsigned V_RESULT = 28672, V_STATE = V_RESULT + 2*16*D*4;
+constexpr unsigned P_SCORE_BYTES = MAXR * N * 4;
+constexpr unsigned P_PROB_BYTES = MAXR * N * 2;
+constexpr unsigned P_STAT_BYTES = MAXR * STAT * 4;
+constexpr unsigned V_SCORE = 0;
+constexpr unsigned V_PROB = V_SCORE + 2 * P_SCORE_BYTES;
+constexpr unsigned V_MASK = V_PROB + 2 * P_PROB_BYTES;
+constexpr unsigned V_SINK = V_MASK + 1024;
+constexpr unsigned V_STATS = V_SINK + 128;
+constexpr unsigned V_RESULT = V_STATS + 2 * P_STAT_BYTES;
+constexpr unsigned V_STATE = V_RESULT + 2 * MAXR * D * 4;
 constexpr unsigned DONE_PAIR = 7, FILLED = 8, RELEASED = 11;
 static_assert(L1KV + 3*KV_BYTES <= 512*1024);
-static_assert(V_STATE + 4*16*(D+STAT) <= 128*1024);
+static_assert(V_STATE + MAXR*(D+STAT)*4 <= 253952);
 
 // Each ready or release event has exactly one producer and one consumer.
 // Keep event ids immediate even for the three-slot modulo ring.
@@ -85,7 +93,7 @@ template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
 __aicore__ inline void score_tile(unsigned tile,unsigned) {
     const unsigned buf = tile%Depth;
     ring_event<false,true>(buf);
-    qk_math<0,Slot,1+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),Slot*8192);
+    qk_math<0,Slot,1+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),Slot*P_SCORE_BYTES);
 }
 
 template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
@@ -118,20 +126,21 @@ struct VectorContext {
 
     template<unsigned Slot>
     __aicore__ inline void normalize(unsigned tile,unsigned) {
+        constexpr unsigned M = Rows < 16 ? 16 : Rows;
         auto* idx=BUF(__ubuf__,int32_t,V_MASK+512);
         auto* mask=BUF(__ubuf__,float,V_MASK);
-        auto* p=BUF(__ubuf__,bfloat16_t,16384+Slot*4096);
-        auto* stats=BUF(__ubuf__,float,V_STATS+Slot*1024);
+        auto* p=BUF(__ubuf__,bfloat16_t,V_PROB+Slot*P_PROB_BYTES);
+        auto* stats=BUF(__ubuf__,float,V_STATS+Slot*P_STAT_BYTES);
         // Keep the id staging area live through slot_mask.
         asc_copy_gm2ub_align(idx,ids+tile*N,N*sizeof(int32_t));
         FENCE(PIPE_MTE2,PIPE_V);
         slot_mask(idx,mask,static_cast<int32_t>(tile==1 ? win_rows : cmp_rows));
         asc_sync_pipe(PIPE_V);
         asc_sync_intra_wait(PIPE_V,1+Slot);
-        probabilities<Rows>(BUF(__ubuf__,float,Slot*8192),mask,p,stats,scale);
+        probabilities<Rows>(BUF(__ubuf__,float,V_SCORE+Slot*P_SCORE_BYTES),mask,p,stats,scale);
         FENCE(PIPE_V,PIPE_MTE3);
         for (unsigned h=0; h<Rows; ++h) {
-            asc_copy_ub2l1(BUF(__cbuf__,void,L1P+Slot*PROB_BYTES+h*32),p+h*N,8,1,0,15);
+            asc_copy_ub2l1(BUF(__cbuf__,void,L1P+Slot*PROB_BYTES+h*32),p+h*N,8,1,0,M-1);
         }
         asc_sync_intra_arrive(PIPE_MTE3,3+Slot);
         FENCE(PIPE_V,PIPE_MTE2);
@@ -140,7 +149,7 @@ struct VectorContext {
     template<unsigned Slot>
     __aicore__ inline void accumulate(unsigned tile,unsigned count) {
         auto* value=BUF(__ubuf__,float,V_RESULT+Slot*Rows*D*4);
-        auto* stats=BUF(__ubuf__,float,V_STATS+Slot*1024);
+        auto* stats=BUF(__ubuf__,float,V_STATS+Slot*P_STAT_BYTES);
         auto* state=BUF(__ubuf__,float,V_STATE);
         auto* sink=BUF(__ubuf__,float,V_SINK);
         asc_sync_intra_wait(PIPE_V,5+Slot);
@@ -180,7 +189,7 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
     for (unsigned team=static_cast<unsigned>(block_idx); team<teams; team+=grid) {
         auto* selected=slots+static_cast<uint64_t>(team/groups)*count*N;
         if ASC_IS_AIC {
-            load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,Rows,16);
+            load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,Rows,Rows < 16 ? 16 : Rows);
             FENCE(PIPE_MTE2,PIPE_MTE1);
             for (unsigned i=0; i<count; i+=2) {
                 Plan::template issue<Rows>(i,count);

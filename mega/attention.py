@@ -284,8 +284,8 @@ class PagedAttention(_Binding):
             or not 1 <= slots.shape[1] // (2 * TILE) <= MAX_ROUNDS
         ):
             raise ValueError("need [T,H,512] queries, [H] sinks and [T,256*R] physical slots")
-        if type(group_heads) is not int or group_heads not in (8, 16):
-            raise ValueError("group_heads must be 8 or 16")
+        if type(group_heads) is not int or group_heads not in (8, 16, 32):
+            raise ValueError("group_heads must be 8, 16 or 32")
         for bank in (compressed, swa):
             if bank.ndim != 4 or bank.shape[2:] != (1, DIM) or not 1 <= bank.numel() // DIM <= 2**31 - 1:
                 raise ValueError("need BF16 PA_BBND pages with one shared head")

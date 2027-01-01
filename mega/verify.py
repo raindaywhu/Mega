@@ -137,7 +137,7 @@ def run_case(data, device, args, result):
         return tuple(x.to(device).contiguous() for x in xs)
 
     shared = move(q, c, w, slots, sink)
-    groups = (8, 16) if q.shape[1] % 16 == 0 else (8,)
+    groups = (8, 16, 32) if q.shape[1] % 32 == 0 else (8, 16) if q.shape[1] % 16 == 0 else (8,)
     variants = {}
     for n in groups:
         op = PagedAttention(*shared, scale=scale, host_test=host, group_heads=n)
@@ -210,7 +210,8 @@ def main():
     cases = [(1, 8, 128), (2, 8, 513)]
     if args.suite == "matrix":
         cases.extend(
-            [(1, 8, 0), (4, 8, 512), (8, 8, 512), (16, 8, 512), (32, 8, 512), (8, 16, 1024), (4, 8, 2048)]
+            [(1, 8, 0), (4, 8, 512), (8, 8, 512), (16, 8, 512), (32, 8, 512), (8, 16, 1024), (4, 8, 2048),
+             (4, 32, 512)]
         )
     if args.suite == "throughput":
         cases = [(t, h, 512) for h in (8, 16, 64) for t in (16, 32, 64, 128)]
