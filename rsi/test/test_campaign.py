@@ -1,6 +1,7 @@
 """Simulate provider and board receipts. Never claim these are Ascend measurements."""
 
 import copy
+import json
 import sys
 import time
 from pathlib import Path
@@ -14,6 +15,33 @@ sys.path.insert(0, str(ROOT))
 import campaign  # noqa: E402
 import loop  # noqa: E402
 import numerics  # noqa: E402
+
+
+@pytest.fixture
+def fake_bundle(tmp_path, monkeypatch):
+    manifest = loop.upstream
+    fixture = {name: "def original(): pass" for name in manifest.HASHES}
+    monkeypatch.setattr(manifest, "HASHES", {key: manifest.digest(value) for key, value in fixture.items()})
+    root = tmp_path / "upstream-cache"
+    loop.write(root / "files.json", fixture)
+    return root
+
+
+def primary(cwd):
+    meta = loop.load(cwd.parent / "upstream.json")
+    return loop.upstream.LOCK["groups"][meta["focus"][0]]
+
+
+def fake_review(cwd):
+    assert (cwd / "upstream/INDEX.md").read_text().startswith("# ")
+    src = next(k for k in primary(cwd) if "/tests/" not in k and (cwd / "upstream" / k).is_file())
+    return json.dumps(dict(accept=True, reason="fixture", source=src, adaptation="test fixture"))
+
+
+def fake_test(cwd):
+    assert (cwd / "upstream/INDEX.md").read_text().startswith("# ")
+    key = next(k for k in primary(cwd) if "/tests/" in k and (cwd / "upstream" / k).is_file())
+    return "# upstream-test: " + key + "::original"
 
 
 def proof():
@@ -36,6 +64,15 @@ def proof():
     )
     fields = dict.fromkeys(required, True)
     fields.update(
+        stack_id="test-stack",
+        precision_id="test-precision",
+        moe_backend="dg",
+        native_backend="flashmla_deepselect",
+        survey_id="test-survey",
+        baseline_survey=dict(
+            cann=dict(eligible=True, trace="c", tokens_s_card=92),
+            flashmla_deepselect=dict(eligible=True, trace="f", tokens_s_card=96),
+        ),
         metric="committed_output_tokens_per_s_per_card",
         pairing="ABBA",
         pairs=4,
@@ -119,10 +156,11 @@ def test_rms_independent_oracle():
 
 
 @pytest.mark.parametrize("target", [115, None])
-def test_default_mission_continues_from_l2_l3(tmp_path, target):
+def test_default_mission_continues_from_l2_l3(tmp_path, target, fake_bundle):
     mission = loop.load(ROOT / "mission.json")
     a = SimpleNamespace(
         state=tmp_path,
+        upstream=fake_bundle,
         device=1,
         local=False,
         env="",
@@ -149,14 +187,20 @@ def test_default_mission_continues_from_l2_l3(tmp_path, target):
             if not rejected:
                 rejected = True
                 return '{"accept":false,"reason":"retry the first production change"}'
-            return '{"accept":true,"reason":"fixture"}'
+            return fake_review(cwd)
         if role == "tester":
             matches = [g for g in mission["gates"] if campaign.test_path(g) in prompt]
             assert len(matches) == 1
-            loop.write(cwd / campaign.test_path(matches[0]), "fake-DEV-test")
+            loop.write(cwd / campaign.test_path(matches[0]), fake_test(cwd))
         if role == "worker":
             assert not (cwd / loop.BODY).exists()
             assert "docs/MegaKernel_B64_EP8.md" in prompt
+            assert "upstream/INDEX.md" in prompt
+            index = (cwd / "upstream/INDEX.md").read_text()
+            if "l2_l3_kv" in index:
+                assert "test_mega_moe.py" not in index
+            (cwd / "upstream/INDEX.md").write_text("worker changed this")
+            (cwd / "upstream/fake.py").write_text("do not transmit")
             loop.write(cwd / "csrc/target40.asc", "fake-device-program-" + cwd.parent.name)
         return "{}"
 
@@ -167,6 +211,7 @@ def test_default_mission_continues_from_l2_l3(tmp_path, target):
             return dict(status="READY")
         assert mode != "judge"
         if mode == "develop":
+            assert not any(name.startswith("upstream/") for name in kw["files"])
             checks.append(kw["checks"])
             assert "csrc/target40.asc" in kw["files"]
             assert kw["layer_checks"]["l2_l3"] == [2, 3]
@@ -261,11 +306,12 @@ def test_promotion_checks_per_rank_batch_and_ep():
         assert not campaign.service_evidence(dict(proof=p), topology)
 
 
-def test_frontier_below_native_keeps_learning(tmp_path, monkeypatch):
+def test_frontier_below_native_keeps_learning(tmp_path, monkeypatch, fake_bundle):
     mission = loop.load(ROOT / "mission.json")
     mission["gates"] = mission["gates"][-2:]
     a = SimpleNamespace(
         state=tmp_path,
+        upstream=fake_bundle,
         device=1,
         local=False,
         env="",
@@ -285,11 +331,11 @@ def test_frontier_below_native_keeps_learning(tmp_path, monkeypatch):
         if role == "planner":
             return '{"hypothesis":"test","mechanism":"test"}'
         if role == "reviewer":
-            return '{"accept":true,"reason":"fixture"}'
+            return fake_review(cwd)
         if role == "worker":
             loop.write(cwd / "csrc/target40.asc", cwd.parent.name)
         if role == "tester":
-            loop.write(cwd / "tests/target40/service.py", "#test")
+            loop.write(cwd / "tests/target40/service.py", fake_test(cwd))
         return "{}"
 
     def board(a, m, mode, dev, **kw):
@@ -370,3 +416,51 @@ def test_previous_native_winner_protected_and_paired_direction_checked():
 def test_preflight_bad_overlay():
     assert "missing" in campaign.invalid_source({})
     assert "x.py:1" in campaign.invalid_source({"csrc/target40.asc": "x", "x.py": "def broken("})
+
+
+def test_pinned_context_isolation(fake_bundle):
+    u = loop.upstream
+    files = u.read_bundle(fake_bundle)
+    gates = loop.load(ROOT / "mission.json")["gates"]
+    assert {path for g in gates for path in u.manifest(g)["files"]} == set(u.HASHES)
+    kv = u.for_gate(files, gates[0])
+    ep = u.for_gate(files, gates[7])
+    test = "deepgemm/tests/test_mega_moe.py"
+    assert "upstream/" + test in ep and "upstream/" + test not in kv
+    receipt = "# upstream-test: " + test + "::original"
+    assert u.test_receipt(ep, receipt, gates[7]) == [(test, "original")]
+    for invalid in ("", receipt.replace("original", "invented"), receipt.replace("test_mega_moe", "fake")):
+        with pytest.raises(ValueError):
+            u.test_receipt(ep, invalid, gates[7])
+    with pytest.raises(ValueError):
+        u.test_receipt(kv, receipt, gates[0])
+    with pytest.raises(ValueError):
+        u.review_receipt(ep, dict(source=test, adaptation="ok"), gates[7])
+    with pytest.raises(ValueError, match="need a test"):
+        u.test_receipt(
+            kv, "# upstream-test: vllm/tests/ut/models/test_deepseek_v41_layer_plan.py::original", gates[0]
+        )
+    files[test] += "\n# tampered"
+    loop.write(fake_bundle / "files.json", files)
+    with pytest.raises(ValueError, match="unverified"):
+        u.read_bundle(fake_bundle)
+
+
+def test_native_survey_fastest_and_identity():
+    gate = loop.load(ROOT / "mission.json")["gates"][-1]
+    result = service_report(True, 100, 110)["detail"]
+    valid = campaign.paired_result(result, gate, "vllm_ascend", 12)
+    p = result["proof"]
+    p["native_backend"] = "cann"
+    with pytest.raises(ValueError, match="fastest"):
+        campaign.paired_result(result, gate, "vllm_ascend", 12)
+    p["baseline_survey"]["flashmla_deepselect"] = {"eligible": False}
+    with pytest.raises(ValueError, match="reason"):
+        campaign.paired_result(result, gate, "vllm_ascend", 12)
+    p["baseline_survey"]["flashmla_deepselect"]["reason"] = "missing deployed backend"
+    assert campaign.paired_result(result, gate, "vllm_ascend", 12)["won"]
+    with pytest.raises(ValueError):
+        campaign.paired_result(result, dict(gate, contract=valid["contract"]), "vllm_ascend", 12)
+    p["baseline_survey"]["cann"]["tokens_s_card"] = float("nan")
+    with pytest.raises(ValueError):
+        campaign.paired_result(result, gate, "vllm_ascend", 12)

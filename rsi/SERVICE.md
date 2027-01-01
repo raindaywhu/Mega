@@ -58,3 +58,15 @@ python3 -I JUDGE CANDIDATE DEVICE SEED INCUMBENT
 | proof 中的布尔字段 | weights、matched_precision、same_traffic、same_cache、same_topology、multistep_correct、quality、ttft_slo、tpot_slo、stable_queue、no_stubs、no_fallback、no_resource_conflicts、generation_accounted、moe_communication 均须由证据支持且为真 |
 
 [回执校验](campaign.py)检查结构、必要断言与负载一致性，并重算配对收益。它无法从标识符复原真实 trace，也无法代替现场采集和复核。禁止用候选自报的布尔值填充 proof。控制器将完整回执保存在本地 round-*/evidence.json，验收需能凭实验标识和源码摘要回查现场记录。
+
+## v3 原生基线预选
+
+在独立评测器中用同一配置先筛选 CANN 和 FlashMLA+DeepSelect。核对请求、精度、缓存和 SLO，检查 profiler 实际调用与回退。若任一路径在该栈不适用，记录具体原因，结论只覆盖合格路径。用合格路径中每卡最终提交吞吐最高的作为原生对照。把预选报告冻结为单独的产物，不得将其数值用作后续 ABBA 实测值。测当前最佳版与测原生时都返回同一份预选描述。
+
+| proof 新字段 | 要求 |
+| --- | --- |
+| stack_id、precision_id、moe_backend、survey_id | 非空字符串，定位部署软件、逐算子精度、实际专家后端与预选报告。报告应能还原共享及路由权重、实际输入格式和 MMA |
+| native_backend | cann 或 flashmla_deepselect，必须属于最快合格路径 |
+| baseline_survey | 对象，键恰好为 cann 和 flashmla_deepselect。每项成功时包含 eligible 为 true、可查的 trace 字符串与有限正数 tokens_s_card。无法参加时包含 eligible 为 false 和非空 reason |
+
+控制器会在第一次合格测量后冻结上述字段和预选对象，包括预选分数。切换版本、流量、精度或基线后使用新状态目录。程序只检查回执数据，硬件采集、trace 真实性及资格判定由独立评测器负责。

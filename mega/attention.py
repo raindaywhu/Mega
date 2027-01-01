@@ -57,7 +57,7 @@ def _packed(cache):
     return (
         cache.ndim == 4
         and cache.shape[2] == 1
-        and cache.shape[3] in (320, 544)
+        and cache.shape[3] in (288, 320, 528, 544)
         and cache.dtype == torch.uint8
     )
 
@@ -201,6 +201,23 @@ def tiled_reference(q, kv, mask, sink, scale=DEFAULT_SCALE, *, serial_dot=False)
     return (weights.unsqueeze(-1) * values).sum(-2) / denom.unsqueeze(-1)
 
 
+def packed_geometry(cache):
+    """The logical page size and byte pitch are independent in a shared KV pool."""
+    if not _packed(cache):
+        raise ValueError("expected packed KV")
+    _, page, _, width = cache.shape
+    pitch = cache.stride(0)
+    if (
+        page not in (64, 128)
+        or cache.stride(-1) != 1
+        or cache.stride(1) != width
+        or not page * width <= pitch <= 2**63 - 1
+        or pitch % 32
+    ):
+        raise ValueError("unsupported packed page stride")
+    return page, pitch
+
+
 class _Binding:
     def bind(self, tensors, dtypes, scale, host_test, library, group_heads=HEADS, persistent=False):
         q = tensors[0]
@@ -215,12 +232,15 @@ class _Binding:
         self.device = q.device
         if self.device.type != ("cpu" if host_test else "npu"):
             raise ValueError("device mismatch; CPU simulation requires host_test=True")
-        for x, dtype in zip(tensors, dtypes, strict=True):
+        for i, (x, dtype) in enumerate(zip(tensors, dtypes, strict=True)):
+            paged = persistent and i in (1, 2) and _packed(x)
+            if paged:
+                packed_geometry(x)
             if (
                 x.device != self.device
                 or x.dtype != dtype
                 or x.layout != torch.strided
-                or not x.is_contiguous()
+                or (not paged and not x.is_contiguous())
                 or x.requires_grad
                 or x.data_ptr() % 32
             ):
@@ -314,6 +334,8 @@ class PagedAttention(_Binding):
         if packed_in and not (_packed(compressed) and _packed(swa)):
             raise ValueError("both paged banks must be packed MXFP rows")
         native_packed = packed_in and not host_test
+        if packed_in:
+            geometry = (*packed_geometry(compressed), *packed_geometry(swa))
         if packed_in and host_test:
             from .quant import dequant_pages
 
@@ -322,9 +344,14 @@ class PagedAttention(_Binding):
         self.pad = q.new_zeros((DIM,))
         self.bind(
             (q, compressed, swa, slots, sink, self.pad),
-            (torch.bfloat16, torch.uint8 if native_packed else torch.bfloat16,
-             torch.uint8 if native_packed else torch.bfloat16, torch.int32, torch.float32,
-             torch.bfloat16),
+            (
+                torch.bfloat16,
+                torch.uint8 if native_packed else torch.bfloat16,
+                torch.uint8 if native_packed else torch.bfloat16,
+                torch.int32,
+                torch.float32,
+                torch.bfloat16,
+            ),
             scale,
             host_test,
             library,
@@ -333,16 +360,19 @@ class PagedAttention(_Binding):
         )
         self.packed_widths = None
         if native_packed:
-            self.launch = self.lib.mega_paged_q
+            self.launch = self.lib.mega_paged_q_v2
             self.launch.restype = ctypes.c_int
             self.launch.argtypes = (
                 [ctypes.c_void_p] * 7
                 + [ctypes.c_uint] * 6
                 + [ctypes.c_float]
-                + [ctypes.c_uint] * 5
+                + [ctypes.c_uint] * 4
+                + [ctypes.c_uint, ctypes.c_uint64] * 2
+                + [ctypes.c_uint]
                 + [ctypes.c_void_p]
             )
             self.packed_widths = (compressed.shape[3], swa.shape[3])
+            self.packed_geometry = geometry
             self.arguments = (
                 *self.pointers,
                 self.teams,
@@ -382,8 +412,15 @@ class PagedAttention(_Binding):
         if self.packed_widths is None:
             rc = self.launch(*self.arguments, self.plans.index(plan), self.group_heads, repeat, self.stream)
         else:
-            rc = self.launch(*self.arguments, self.plans.index(plan), self.group_heads,
-                             *self.packed_widths, repeat, self.stream)
+            rc = self.launch(
+                *self.arguments,
+                self.plans.index(plan),
+                self.group_heads,
+                *self.packed_widths,
+                *self.packed_geometry,
+                repeat,
+                self.stream,
+            )
         if rc:
             raise RuntimeError(f"mega_paged rc={rc}: 1 arguments, 2 host protocol, 3 leftover event")
         return self.out

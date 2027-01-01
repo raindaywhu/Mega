@@ -1,5 +1,7 @@
 # MegaKernel 设备实现设计 · 950DT / DeepSeek V4.1-Flash
 
+[最新算子复用与上板说明](UPSTREAM_REUSE.md)给出可运行的层表、量化、对照测试与后端选择。设备层表参考 [build_layer_plan](../mega/v41.py)。KV 源与索引源分开编码，步次、请求代次、页版本与选择版号共同约束槽位复用。新布局的页长及字节 pitch 分开传递。R28 历史数据只适用于当时的实现。
+
 本轮[复核](MEGAKERNEL_REVIEW.md)更新了执行与验证顺序。原设计基于 [Mega df8daa1](https://github.com/raindaywhu/Mega/tree/df8daa14bd6a49fc23b5140685f36d9c6e0b4726) 的设备实现方案。控制器自动将此文档和[路由回放工具](../tools/mega_route_replay.py)提供给开发、测试和复核会话。R28 公共设备函数已提取，完整目标入口与板上验证仍待完成。
 
 ## 1. 第一版的执行边界

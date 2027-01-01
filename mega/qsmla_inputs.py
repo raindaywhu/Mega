@@ -121,7 +121,7 @@ def pack(side, device, use_writer):
     if decoded.abs().sum() == 0 or not torch.isfinite(decoded).all():
         raise ValueError("invalid or empty packed rows")
     rel = float((decoded.float() - x.float()).norm() / x.float().norm().clamp_min(1e-8))
-    if rel > (0.30 if side.width == 320 else 0.06):
+    if rel > (0.30 if side.width in (288, 320) else 0.06):
         raise ValueError(f"unexpected KV format or scales: relative L2={rel:.6g}")
     return cache, decoded, rel
 

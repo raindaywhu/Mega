@@ -31,7 +31,10 @@ def check_both(inputs, scale=512**-0.5):
     actual = op.enqueue(True).clone()
     assert torch.equal(serial, actual)
     assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, tiled_reference(*inputs, scale), atol=2e-5, rtol=3e-4)
+    # The host MMAD accumulates in increasing K order. A BLAS reduction
+    # can land on the opposite side of the BF16 weight rounding boundary.
+    expected = tiled_reference(*inputs, scale, serial_dot=True)
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=3e-4)
     torch.testing.assert_close(actual, dense_reference(*inputs, scale), atol=0.01, rtol=0.01)
     return actual
 
@@ -102,8 +105,9 @@ def test_logical_to_physical_and_invalid_pages():
     check_both((q, kv, valid, s))
 
 
-def test_long_indices_and_visible_prefix():
-    cache = torch.randn(4, 128, 1, 512).bfloat16()
+@pytest.mark.parametrize("seed", [1, 13])
+def test_long_indices_and_visible_prefix(seed):
+    cache = torch.randn(4, 128, 1, 512, generator=torch.Generator().manual_seed(seed)).bfloat16()
     table = torch.tensor([[3, 2, 1, 0]])
     seq = torch.tensor([511])
     ids = torch.arange(385)[None, :]

@@ -16,6 +16,7 @@ SOURCES = [
     "csrc/target40.asc",
     "csrc/attention_device.hpp",
     "csrc/paged.hpp",
+    "csrc/packed_layout.hpp",
     "csrc/dual_bank.asc",
     "mega/attention.py",
     "mega/packed_decode.py",
@@ -189,6 +190,38 @@ def service_evidence(q, topology=None):
     )
 
 
+def native_contract(proof, routes):
+    """Freeze the fastest eligible route of the trusted judge's deployment survey."""
+    survey = proof.get("baseline_survey")
+    if not isinstance(survey, dict) or set(survey) != set(routes):
+        raise ValueError("missing native backend survey")
+    ids = [proof.get(k) for k in ("stack_id", "precision_id", "moe_backend", "native_backend", "survey_id")]
+    if not all(isinstance(v, str) and v.strip() for v in ids):
+        raise ValueError("missing deployment, precision, survey or backend identity")
+    eligible = {}
+    for key, entry in survey.items():
+        if not isinstance(entry, dict):
+            raise ValueError("bad survey entry")
+        if entry.get("eligible") is False:
+            if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+                raise ValueError("unavailable native backend needs a reason")
+            continue
+        rate = entry.get("tokens_s_card")
+        if (
+            entry.get("eligible") is not True
+            or not isinstance(entry.get("trace"), str)
+            or not entry["trace"].strip()
+            or type(rate) not in (int, float)
+            or not math.isfinite(rate)
+            or rate <= 0
+        ):
+            raise ValueError("missing native backend trace or comparable throughput")
+        eligible[key] = rate
+    if not eligible or eligible.get(proof["native_backend"]) != max(eligible.values()):
+        raise ValueError("compare with fastest eligible native backend")
+    return [*ids, survey]
+
+
 def paired_result(q, gate, baseline_kind, seed):
     """Check trusted-judge identity and recompute scores from matched ABBA blocks."""
     from statistics import median
@@ -209,6 +242,8 @@ def paired_result(q, gate, baseline_kind, seed):
         if not isinstance(value, str) or not value.strip():
             raise ValueError("expected nonempty evidence and workload IDs")
     contract = [p["workload_id"], p["ttft_limit_ms"], p["tpot_limit_ms"]]
+    if gate.get("native_routes"):
+        contract.extend(native_contract(p, gate["native_routes"]))
     if gate.get("contract") is not None and gate["contract"] != contract:
         raise ValueError("workload or SLO drift")
     blocks = q.get("abba")

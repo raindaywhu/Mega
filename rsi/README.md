@@ -6,7 +6,7 @@
 
 ## 从旧任务切换
 
-本版新起点是 L2→L3，默认目录为 `rsi/run-l23-v2/`。保留旧版 `rsi/run-l23/` 和 `rsi/run/` 的候选和回执，不要复制旧 state.json 或沿用旧任务。若旧控制器仍在运行，先通过旧工作树或显式 `python3 rsi/loop.py stop --state rsi/run-l23` 请求停止，状态目录按实际旧任务选择，等待已发起的作业退出再使用同一张卡。新任务中断后一直使用新目录与固定提交续跑。独立工作树可避免正在运行的控制器读到更新中的脚本。
+本版新起点是 L2→L3，默认目录为 `rsi/run-l23-v3/`。保留旧版 `rsi/run-l23-v2/`、`rsi/run-l23/` 和 `rsi/run/` 的候选和回执，不要复制旧 state.json 或沿用旧任务。若旧控制器仍在运行，先通过旧工作树或显式 `python3 rsi/loop.py stop --state rsi/run-l23` 请求停止，状态目录按实际旧任务选择，等待已发起的作业退出再使用同一张卡。新任务中断后一直使用新目录与固定提交续跑。独立工作树可避免正在运行的控制器读到更新中的脚本。
 
 ## 给本地 Agent 的入口
 
@@ -17,14 +17,18 @@
 3. 在**本地 Mega 根目录**执行下列命令。替换示例参数。Windows 可将 python3 换成实际的 Python 入口。doctor 检查本地 CLI 的可执行路径和服务器编译、设备环境。模型是否能调用、写文件和解析结果需看首轮实测。
 
 ```bash
+python3 rsi/upstream.py sync
+python3 rsi/upstream.py audit
 python3 rsi/loop.py doctor --ssh lab950 --repo /srv/test/Mega --env /srv/test/activate.sh --device 0
 python3 rsi/loop.py start --ssh lab950 --repo /srv/test/Mega --env /srv/test/activate.sh --device 0 --hours 8 --rounds 50
 python3 rsi/loop.py status
 ```
 
-`start` 在本地后台运行，保证电脑不休眠。受管终端会清理子进程时改用前台 `run` 并由本地进程管理工具托管。两者择一。只出现 PID 不能说明首轮成功。检查控制器进程、`rsi/run-l23-v2/controller.log` 和 `STATUS.json` 是否持续推进。默认运行目录为本地 `rsi/run-l23-v2/`，可用 `--state` 指定其他私有目录，在所有命令中保持一致。默认时长 6 小时、总轮次 24，示例的 8 小时和 50 轮只是一批实验预算。每次模型调用默认最多 900 秒，可用 `--turn-seconds` 调整。模型沿用 CLI 配置，也可显式传 `--model` 和 `--claude`。
+`start` 在本地后台运行，保证电脑不休眠。受管终端会清理子进程时改用前台 `run` 并由本地进程管理工具托管。两者择一。只出现 PID 不能说明首轮成功。检查控制器进程、`rsi/run-l23-v3/controller.log` 和 `STATUS.json` 是否持续推进。默认运行目录为本地 `rsi/run-l23-v3/`，可用 `--state` 指定其他私有目录，在所有命令中保持一致。默认时长 6 小时、总轮次 24，示例的 8 小时和 50 轮只是一批实验预算。每次模型调用默认最多 900 秒，可用 `--turn-seconds` 调整。模型沿用 CLI 配置，也可显式传 `--model` 和 `--claude`。
 
-建议启动前准备独立目录并给 doctor、start 和后续恢复命令加 `--references <本地目录>`。优先选取 [TPOT41 的全层设备函数](../docs/WORK_PLAN.md)、pypto-lib 的模型配置、HC/Engram 与层组实现，以及实际部署版本 vLLM-Ascend 的模型、量化和 Attention 代码。在目录内用 Markdown 注明版本与生效条件。仅收录允许模型阅读的 UTF-8 源码或 Markdown，排除隐藏文件、符号链接和整仓，最多 300 个文件、8 MiB。资料随各会话工作区提供，不作为候选上传到服务器。内容摘要随任务冻结。
+默认带卡任务会校验[上游锁文件](upstream.lock.json)。同步后请在有 PyTorch 的机器执行 `python3 rsi/upstream_check.py`。首次执行请按[算子复用与上板说明](../docs/UPSTREAM_REUSE.md)完成两种缓存布局回归。参考来自同一 Git 提交，已同步且 audit 合格可复用缓存。规划会话收到关卡索引，另外三个角色分别在独立工作区读取对应源码和测试。开发测试的出处与复核依据都会保留。
+
+如果需要额外参考，可准备独立目录并给 doctor、start 和后续恢复命令加 `--references <本地目录>`。优先选取 [TPOT41 的全层设备函数](../docs/WORK_PLAN.md)、pypto-lib 的模型配置、HC/Engram 与层组实现，以及实际部署版本 vLLM-Ascend 的模型、量化和 Attention 代码。在目录内用 Markdown 注明版本与生效条件。仅收录允许模型阅读的 UTF-8 源码或 Markdown，排除隐藏文件、符号链接和整仓，最多 300 个文件、8 MiB。资料随各会话工作区提供，不作为候选上传到服务器。内容摘要随任务冻结。
 
 ## 任务如何继续
 

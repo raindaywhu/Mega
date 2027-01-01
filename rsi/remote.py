@@ -213,6 +213,7 @@ def execute(req):
                 "rsi/mpmd.py",
                 "rsi/SERVICE.md",
                 "docs/MEGAKERNEL_REVIEW.md",
+                "docs/UPSTREAM_REUSE.md",
             )
             .decode()
             .splitlines()

@@ -2,34 +2,44 @@
 
 Rows are little-endian packed caches: width 320 is 256 B of low-then-high
 E2M1 nibbles plus 32 BF16 group-16 scales; width 544 is 512 B of E4M3FN plus
-16 BF16 group-32 scales. ``unpack_rows`` is the normative replay decoder;
+16 BF16 group-32 scales. FlashMLA uses 528 B (FP8 + 16 UE8M0) and
+288 B (packed FP4 + 32 E4M3FN scales). ``unpack_rows`` is the normative replay decoder;
 ``quantize_rows`` is its deterministic test encoder.
 """
 
 import torch
 
 DIM = 512
-FORMATS = {320: (256, 16), 544: (512, 32)}
+FORMATS = {320: (256, 16), 544: (512, 32), 288: (256, 16), 528: (512, 32)}
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def unpack_rows(payload):
-    """CPU, little-endian MXFP4 E2M1 G16 or E4M3FN G32 + trailing BF16 scales."""
+    """CPU, little-endian MXFP4 E2M1 G16 or E4M3FN G32 with format-specific scales."""
     if payload.device.type != "cpu" or payload.dtype != torch.uint8 or payload.ndim != 2:
         raise ValueError("need a CPU uint8 row matrix")
-    if payload.shape[1] == 320:
+    width = payload.shape[1]
+    if width in (320, 288):
         packed = payload[:, :256]
         codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1)
         lut = torch.tensor(_E2M1)
         values = lut[(codes & 7).long()].masked_fill(codes == 8, 0.0)
         values = torch.where(codes >= 8, -values, values)
         size, group = FORMATS[320]
-    elif payload.shape[1] == 544:
+    elif width in (544, 528):
         values = payload[:, :512].contiguous().view(torch.float8_e4m3fn).float()
         size, group = FORMATS[544]
     else:
         raise ValueError("unsupported payload width")
-    scale = payload[:, size:].contiguous().view(torch.bfloat16).float()
+    raw = payload[:, size:].contiguous()
+    if width == 528:
+        if (raw == 255).any():
+            raise ValueError("invalid UE8M0 scale")
+        scale = torch.exp2(raw.float() - 127)
+    elif width == 288:
+        scale = raw.view(torch.float8_e4m3fn).float()
+    else:
+        scale = raw.view(torch.bfloat16).float()
     decoded = (values * scale.repeat_interleave(group, dim=1)).bfloat16()
     if not torch.isfinite(decoded).all() or (scale < 0).any():
         raise ValueError("invalid payload or scale")
@@ -51,29 +61,48 @@ def quantize_rows(values, width):
         or values.shape[1] != DIM
         or width not in FORMATS
     ):
-        raise ValueError("expected CPU BF16 [rows, 512] and width 320 or 544")
+        raise ValueError("expected CPU BF16 [rows, 512] and width 288, 320, 528 or 544")
     rows = values.shape[0]
     f = values.float()
     if not torch.isfinite(f).all():
         raise ValueError("nonfinite values")
-    if width == 544:
+    if width in (544, 528):
         grouped = f.view(rows, 16, 32)
-        scale = _power_of_two_scale(grouped.abs().amax(-1), 448.0)
+        peak = grouped.abs().amax(-1)
+        scale = _power_of_two_scale(peak, 448.0)
+        if width == 528:
+            scale = torch.exp2((peak / 448).clamp_min(1e-4).log2().ceil())
         norm = (f.view(rows, 16, 32) / scale[..., None]).reshape(rows, DIM)
         data = norm.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous().view(torch.uint8)
         group = 32
     else:
         grouped = f.view(rows, 32, 16)
         scale = _power_of_two_scale(grouped.abs().amax(-1), 6.0)
+        if width == 288:
+            scale = (grouped.abs().amax(-1) / 6).clamp(2**-9, 448).to(torch.float8_e4m3fn).float()
         norm = (grouped / scale[..., None]).reshape(rows, DIM)
         grid = torch.tensor(_E2M1)
         negative = norm < 0
         code = (norm.abs()[..., None] - grid).abs().argmin(-1).to(torch.uint8)
         code = code | (negative.to(torch.uint8) << 3)
-        code = code.masked_fill(code == 8, 0)
+        if width == 288:
+            # E2M1 round-to-nearest-even, preserving negative zero.
+            edges = (grid[:-1] + grid[1:]) / 2
+            mag = norm.abs()
+            lower = torch.bucketize(mag, edges)
+            tie = mag == edges[lower.clamp_max(6)]
+            code = (lower + (tie & ((lower & 1) != 0))).byte()
+            code |= torch.signbit(norm).byte() << 3
+        else:
+            code = code.masked_fill(code == 8, 0)
         code = code.view(rows, 256, 2)
         data = (code[..., 0] | (code[..., 1] << 4)).contiguous()
         group = 16
+    if width in (528, 288):
+        raw = (
+            (scale.log2() + 127).byte() if width == 528 else scale.to(torch.float8_e4m3fn).view(torch.uint8)
+        )
+        return torch.cat((data, raw), dim=1).contiguous()
     scale_bytes = scale.to(torch.bfloat16).contiguous().view(torch.uint16).view(torch.uint8)
     scale_bytes = scale_bytes.view(rows, DIM // group, 2).reshape(rows, DIM // group * 2)
     return torch.cat((data, scale_bytes), dim=1).contiguous()

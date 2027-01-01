@@ -4,7 +4,9 @@
 
 **自主迭代**　[本地 Agent 交接指令](rsi/START.md)和[运行说明](rsi/README.md)可启动本地 Claude CLI 经 SSH 上板。默认任务从 [L2 Full → L3 Reuse 真实跨层计算](rsi/l2_l3.md)开始，扩展到 L0–39、跨卡通信、整步生成和吞吐对照。仓库尚未实现完整 40 层模型入口，开发检查点不能作为模型验收。
 
-**本轮修订**　[设计复核与实验顺序](docs/MEGAKERNEL_REVIEW.md)给出高吞吐调度依据。R28 已提取[可复用设备函数](csrc/attention_device.hpp)。RSI 分三步验证 L2→L3，加入[物理核与缓冲依赖检查](rsi/mpmd.py)，分别记录可继续开发的版本和实测领先原生的版本。旧任务请按[迁移说明](rsi/README.md)切换。
+**算子复用与 RSI v3**　按[操作说明](docs/UPSTREAM_REUSE.md)同步上游，运行 CPU 差分和 950DT 布局检查。[新版提示词](rsi/START.md)从 L2→L3 推进到 40 层单入口与真实服务吞吐。[任务表](rsi/mission.json)为每关分发固定版本的源码和测试。缓存新增 64 行 C2 页、独立页跨度及 FlashMLA 288/528 字节行。旧 R28 的性能数据不代表新路径的实测值。
+
+**设计与约束**　[设计复核与实验顺序](docs/MEGAKERNEL_REVIEW.md)给出高吞吐调度依据。R28 已提取[可复用设备函数](csrc/attention_device.hpp)。RSI 分三步验证 L2→L3，加入[物理核与缓冲依赖检查](rsi/mpmd.py)，分别记录可继续开发的版本和实测领先原生的版本。旧任务请按[迁移说明](rsi/README.md)切换。
 
 **当前进度**　[Round 28](docs/round28.md) 的 H64 静态混合内核已支持直接读取滑窗 MXFP8 与压缩 MXFP4 页。两个 32 头半块共享一次 KV 搬入，AIC 和两个 AIV 分时复用各自的计算资源。B64、H64、TopK512 的 packed 内核 profiler 中位数为 66.18 µs，Event P50 为 88.76 µs。原生比较需要同卡重测。
 

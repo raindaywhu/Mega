@@ -142,7 +142,19 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
     asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
 }
 
+#include "packed_layout.hpp"
 #ifndef MEGA_HOST_TEST
+__aicore__ inline void gather_packed_row(__ubuf__ uint8_t* dst, __gm__ uint8_t* src,
+                                         unsigned width) {
+    if (width == 528) {
+        // Do not read past the last token of a page. Both lengths are 32B multiples.
+        asc_copy_gm2ub_align(dst, src, 512);
+        asc_copy_gm2ub_align(dst + 512, src + 496, 32);
+    } else {
+        asc_copy_gm2ub_align(dst, src, width);
+    }
+}
+
 __aicore__ inline float packed_bf2f(uint16_t b) {
     union { uint32_t u; float f; } x;
     x.u = static_cast<uint32_t>(b) << 16;
@@ -305,7 +317,9 @@ template<unsigned Depth>
 __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* window,
                                           __gm__ uint8_t* zero, __gm__ int32_t* slots,
                                           unsigned cmp_rows, unsigned win_rows, unsigned count,
-                                          unsigned cmp_width, unsigned win_width) {
+                                          unsigned cmp_width, unsigned win_width,
+                                          unsigned cmp_page, uint64_t cmp_pitch,
+                                          unsigned win_page, uint64_t win_pitch) {
     constexpr unsigned Half = N / 2;
     constexpr unsigned Packed = 0, PackedBytes = Half * 544, Rows = 100352;
     constexpr unsigned Nz = 165888;
@@ -328,8 +342,9 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
             for (unsigned j = 0; j < Half; ++j) {
                 const unsigned id = static_cast<unsigned>(ids[j]);
                 const bool ok = id < (chunk == 1 ? win_rows : cmp_rows);
-                __gm__ uint8_t* src = ok ? b0 + static_cast<uint64_t>(id) * w0 : zero;
-                asc_copy_gm2ub_align(p0 + j * w0, src, w0);
+                __gm__ uint8_t* src = ok ? b0 + packed_offset(id, w0,
+                    chunk == 1 ? win_page : cmp_page, chunk == 1 ? win_pitch : cmp_pitch) : zero;
+                gather_packed_row(p0 + j * packed_ub_width(w0), src, w0);
             }
             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
         }
@@ -345,7 +360,16 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
             const unsigned width = i == 1 ? win_width : cmp_width;
             if (!pb) asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
             else asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID1);
-            if (width == 544)
+            const unsigned local_width = packed_ub_width(width);
+            if (local_width != width) {
+                // Correctness path for FlashMLA. Reuse the R28 VF with BF16
+                // scales expanded only in this half-tile's private UB.
+                FENCE(PIPE_MTE2, PIPE_S);
+                for (unsigned j = 0; j < Half; ++j)
+                    expand_packed_scales(packed + j * local_width, width);
+                FENCE(PIPE_S, PIPE_V);
+            }
+            if (local_width == 544)
                 decode_fp8_rows_vf(reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(packed), rows);
             else
                 decode_fp4_rows_vf(reinterpret_cast<__ubuf__ fp4x2_e2m1_t*>(packed), rows);
@@ -368,8 +392,9 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
                 for (unsigned j = 0; j < Half; ++j) {
                     const unsigned id = static_cast<unsigned>(ids[nidoff + j]);
                     const bool ok = id < nbound;
-                    __gm__ uint8_t* src = ok ? nbank + static_cast<uint64_t>(id) * nwidth : zero;
-                    asc_copy_gm2ub_align(npacked + j * nwidth, src, nwidth);
+                    __gm__ uint8_t* src = ok ? nbank + packed_offset(id, nwidth,
+                        ni == 1 ? win_page : cmp_page, ni == 1 ? win_pitch : cmp_pitch) : zero;
+                    gather_packed_row(npacked + j * packed_ub_width(nwidth), src, nwidth);
                 }
                 if (!nb) asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 else asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
@@ -721,7 +746,11 @@ __aicore__ inline void paged_team_body(
     __gm__ bfloat16_t* q, __gm__ bfloat16_t* cmp, __gm__ bfloat16_t* win, __gm__ int32_t* slots,
     __gm__ float* sink, __gm__ bfloat16_t* zero, __gm__ float* out, unsigned team, unsigned groups,
     unsigned count, unsigned cmp_rows,unsigned win_rows,float scale,
-    unsigned cmp_width=0, unsigned win_width=0) {
+    unsigned cmp_width=0, unsigned win_width=0,
+    unsigned cmp_page=128, uint64_t cmp_pitch=0, unsigned win_page=128, uint64_t win_pitch=0) {
+#ifdef MEGA_HOST_TEST
+    (void)cmp_page; (void)cmp_pitch; (void)win_page; (void)win_pitch;
+#endif
     if constexpr (!Packed) { (void)cmp_width; (void)win_width; }
     constexpr bool Dual = Rows == 64;
     constexpr unsigned G = Dual ? Rows / 2 : Rows;
@@ -832,7 +861,7 @@ __aicore__ inline void paged_team_body(
                 stage_pages_packed<Plan::depth>(
                     reinterpret_cast<__gm__ uint8_t*>(cmp),reinterpret_cast<__gm__ uint8_t*>(win),
                     reinterpret_cast<__gm__ uint8_t*>(zero),selected,cmp_rows,win_rows,active,
-                    cmp_width,win_width);
+                    cmp_width,win_width,cmp_page,cmp_pitch,win_page,win_pitch);
 #endif
             }
         }

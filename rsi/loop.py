@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 import campaign
+import upstream
 
 HERE = Path(__file__).resolve().parent
 PASS = {
@@ -275,6 +276,11 @@ def independent_test(a, gate, folder, base, cand, ctx):
         + "\n"
         + task_text(gate)
     )
+    if "upstream/INDEX.md" in base:
+        message += """
+先读 upstream/INDEX.md 和本关的原始测试，选取相关 fixture、输入生成器或 reference，写成可独立执行的数值与反例检查。
+文件顶格写 # upstream-test: repo/tests/path.py::symbol 记录每项来源，路径从 INDEX 原样取，函数必须真实存在。说明移植的断言和错实现如何失败。
+不得在测试时依赖 upstream 目录、上游包或下载。"""
     ask(a, "tester", message, w)
     data = source(w, name)
     if data:
@@ -298,9 +304,20 @@ def review(a, gate, folder, base, cand, verdict):
         + "\n回执："
         + enc(verdict.get("detail", {}).get(gate["name"], verdict))[:3500]
     )
+    if "upstream/INDEX.md" in base:
+        prompt += """
+读 upstream/INDEX.md，逐项核对本关原始实现与测试。检查输入、输出布局、精度和可检错性，拒绝只写引用或重放参考。
+接受时 JSON 增加 source 和 adaptation 两个字符串。source 取索引中的算子文件完整相对路径，去掉 upstream/ 前缀。
+adaptation 说明源符号、候选调用、移植断言与负例，核对许可证。"""
     obj = parse(ask(a, "reviewer", prompt, w))
     reason = str(obj.get("reason", ""))[:900]
     verdict["review"] = dict(reason=reason, accepted=obj.get("accept") is True and bool(reason.strip()))
+    if verdict["review"]["accepted"] and "upstream/INDEX.md" in base:
+        try:
+            verdict["review"].update(upstream.review_receipt(base, obj, gate))
+        except ValueError as exc:
+            reason = str(exc)
+            verdict["review"].update(accepted=False, reason=reason)
     if not verdict["review"]["accepted"]:
         verdict["status"] = "REVIEW_REJECTED"
         verdict["detail"] = {"revision_needed": reason or "No review evidence"}
@@ -454,6 +471,8 @@ def reflect(a, state, history, folder):
 def run(a, m):
     st = a.state
     references = campaign.references(getattr(a, "references", None))
+    needs_sources = any(g.get("upstream") for g in m["gates"]) and a.device >= 0
+    bank = upstream.read_bundle(a.upstream) if needs_sources else {}
     sig = digest(
         enc(
             [m, a.repo, a.ssh, a.local, a.env, digest(enc(references))]
@@ -461,6 +480,8 @@ def run(a, m):
                 (HERE / n).read_text(encoding="utf-8")
                 for n in (
                     "loop.py",
+                    "upstream.py",
+                    "upstream.lock.json",
                     "campaign.py",
                     "mpmd.py",
                     "remote.py",
@@ -554,8 +575,7 @@ def run(a, m):
     snap = remote(a, m, "snapshot", -1)
     if snap["status"] != "SNAPSHOT":
         raise RuntimeError(str(snap))
-    base = snap["files"]
-    base.update(references)
+    shared = {**snap["files"], **references}
     devready = False
 
     def allowed():
@@ -563,6 +583,7 @@ def run(a, m):
 
     while allowed() and s["round"] < a.rounds:
         gate = m["gates"][s["depth"]]
+        base = {**shared, **upstream.for_gate(bank, gate)}
         if gate.get("service"):
             if not a.service_judge:
                 s["feedback"] = (
@@ -590,6 +611,8 @@ def run(a, m):
         n = s["round"]
         folder = st / ("round-%04d" % n)
         folder.mkdir(exist_ok=True)
+        if "upstream/INDEX.md" in base:
+            write(folder / "upstream.json", upstream.manifest(gate))
         save("STARTING")
         kfiles = load(st / s["k"]["path"]) if s["k"] else {}
         cand = dict(kfiles)
@@ -614,7 +637,14 @@ def run(a, m):
         else:
             ctx = context(m, s, gate, s["history"])
             save("PLANNING")
-            proposal = plan(a, ctx, gate, folder, explore)
+            index = base.get("upstream/INDEX.md", "")
+            proposal = plan(
+                a,
+                ctx + ("从下列索引选择相关源码和测试，给出移植与证伪实验。" + index if index else ""),
+                gate,
+                folder,
+                explore,
+            )
             if not allowed():
                 save("PAUSED_BEFORE_WORKER")
                 return
@@ -644,6 +674,8 @@ def run(a, m):
 """
             if gate.get("files") == [BODY]:
                 message += '仅在不能编辑时可以返回 {"code":"完整函数体"}。'
+            if index:
+                message += "先读 upstream/INDEX.md、对应调用点、设备函数与上游用例。按部署条件移植设备逻辑，写明来源和差异。严禁以额外 host launch 代替单核内复用。"
             instructions = message + ctx + "\nexperiment=" + enc(proposal) + "\n" + task_text(gate)
             save("IMPLEMENTING")
             answer = ask(a, "worker", instructions, work)
@@ -682,6 +714,14 @@ def run(a, m):
         s["try_k"] = False
         receipts = []
         invalid = campaign.invalid_source(cand, base) if campaign.project(gate) else None
+        if not invalid and "upstream/INDEX.md" in base and gate["kind"] == "develop":
+            try:
+                write(
+                    folder / "reused-tests.json",
+                    upstream.test_receipt(base, cand.get(campaign.test_path(gate), ""), gate),
+                )
+            except ValueError as exc:
+                invalid = str(exc)
         if invalid and key not in s["seen"]:
             verdict = {"status": "STATIC_FAIL", "detail": invalid}
         elif not cand or (cand == kfiles and not auto_probe):
@@ -710,12 +750,19 @@ def run(a, m):
                     if not allowed():
                         break
                 verdict.update(gate=g["name"], seed=seed, files_digest=sha)
-                if verdict["status"] == "DEV_TESTS_PASS" and gate["kind"] == "develop":
+                if (verdict["status"] == "DEV_TESTS_PASS" and gate["kind"] == "develop") or (
+                    bank
+                    and g.get("service")
+                    and verdict["status"] in ("SEARCH_BETTER", "SEARCH_PROGRESS")
+                    and not auto_probe
+                ):
                     s["pending"] = None
                     save("REVIEWING")
                     write(folder / "raw_tests.json", verdict)
                     if allowed():
-                        review(a, gate, folder, base, cand, verdict)
+                        # Prefix regressions must use their own source group and test.
+                        review_base = {**shared, **upstream.for_gate(bank, g)}
+                        review(a, g, folder, review_base, cand, verdict)
                     else:
                         verdict.update(status="REVIEW_DEFERRED", detail="budget/stop before review")
                 receipts.append(verdict)
@@ -818,8 +865,11 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run-l23-v2")
+    parser.add_argument("--state", type=Path, default=HERE / "run-l23-v3")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
+    parser.add_argument(
+        "--upstream", type=Path, default=upstream.DEFAULT, help="verified upstream.py sync cache"
+    )
     parser.add_argument("--references", type=Path, help="curated local reference sources for Claude")
     parser.add_argument("--device", type=int, default=-1)
     parser.add_argument("--local", action="store_true", help="Linux host-only development, no SSH")
@@ -883,8 +933,19 @@ def main():
             )
         ):
             parser.error("custom gates need a pinned remote checker")
+    if any(g.get("upstream") for g in m["gates"]) and a.device >= 0:
+        try:
+            upstream.read_bundle(a.upstream)
+            for g in m["gates"]:
+                if g.get("upstream"):
+                    upstream.manifest(g)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+    else:
+        a.upstream = None
     a.deadline = time.time() + 3600 * a.hours
     if a.action == "doctor":
+        print("Upstream:", upstream.PINS if a.upstream else "not loaded")
         print("Reference files:", len(campaign.references(a.references)))
         print("Claude CLI:", shutil.which(a.claude) or "NOT FOUND")
         result = remote(a, m, "probe", a.device)
