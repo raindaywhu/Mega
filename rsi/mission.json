@@ -3,8 +3,16 @@
   "north_star": "DeepSeek V4.1-Flash / 950DT 高吞吐 Decode。第一项就是 L2 Full → L3 Reuse 真实跨层计算。从同一设备入口扩展到每 rank 一次 launch 执行 L0–39 全部 Attention、MoE 和通信。离线静态 MPMD，同一物理 AIC/AIV 计算分时独占。按社区逐算子精度，核对 W4A4 范围。首选每卡 B64、DP8/TP1/EP8。Attention 分波、目的端整批按专家聚合。对齐模型质量、TTFT/TPOT P95 并持续提高有效提交输出 token/s/卡。禁止以代理、单算子或单次图回放结题。",
   "gates": [
     {
+      "name": "l2_l3_kv", "kind": "develop", "layers": [2,3],
+      "goal": "L2→L3 第一个真实依赖。在 csrc/target40.asc 由一个设备入口处理 L2 的 C2 压缩、索引、TopK、写窗以及 L3 的真实读取和独立写窗。可从参考投影输入切入。覆盖正常、扰动、恢复和无压缩行。不在此关实现整套 MoE。"
+    },
+    {
+      "name": "l2_l3_attn", "kind": "develop", "layers": [2,3],
+      "goal": "在上一关基础上完成两层投影、RoPE、真实稀疏 Attention 和输出投影。复用 csrc/attention_device.hpp 的 paged_team_body。可用参考提供进入 L3 的 HC，压缩 KV 和索引必须由本次 L2 生产。验证仅滑窗、尾块、页表换代。"
+    },
+    {
       "name": "l2_l3", "kind": "develop", "layers": [2,3],
-      "goal": "从 L2→L3 开始。在 csrc/target40.asc 实现同一混合入口的真实 L2 Full、L3 Reuse。读 docs/MegaKernel_B64_EP8.md 和 rsi/l2_l3.py。先在此两层接口内接 C2 压缩、TopK、两层独立写窗与 R28，再增量补齐实际投影、HC、归一化、路由、共享及路由专家、残差。L3 必须消费 L2 的最终状态及选中的压缩 KV 和索引。固定检查通过前留在本关继承草稿，不回去做整数或 RMSNorm 原型。"
+      "goal": "闭合 L2 Full → L3 Reuse。禁止再注入 L3 输入。两层都包含真实 HC、归一化、路由、共享及选中路由专家 GEMM 与残差。一个混合入口，L3 实际消费 L2 最终状态、选中压缩 KV 和索引。保持先前接口的回归。"
     },
     {
       "name": "l0_l3", "kind": "develop", "layers": [0,1,2,3],
@@ -24,7 +32,7 @@
     },
     {
       "name": "exchange40", "kind": "develop",
-      "goal": "把前面各切片接进真正的设备内 EP dispatch、共享和路由专家、combine。Attention 可分波，在目的端整批聚合专家。实现可实跑的多卡入口、代次和窗口回压。覆盖零工作 rank、迟到、偏斜和重复回包。单卡回放只记开发覆盖。用 tools/mega_route_replay.py 对比分批访问量，禁止将估计值当作 HBM 实测。"
+      "goal": "把前面各切片接进真正的设备内 EP dispatch、共享和路由专家、combine。Attention 可分波，在目的端整批聚合专家。实现可实跑的多卡入口、代次和窗口回压。覆盖零工作 rank、迟到、偏斜和重复回包。单卡回放只记开发覆盖。用 tools/mega_route_replay.py 对比每波重读、整批合并与末波前满块比例，优先验证早发与合并，禁止将估计值当作 HBM 实测。"
     },
     {
       "name": "backbone40", "kind": "develop", "layers": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39],
@@ -41,7 +49,7 @@
     {
       "name": "throughput", "kind": "search", "requires_npu": true, "service": true, "direction": "higher", "min_gain": 0.0,
       "topology": {"dp": 8, "tp": 1, "ep": 8, "world_size": 8, "batch_per_rank": 64},
-      "goal": "以每卡 B64 的 DP8/TP1/EP8 为主验收点。先对照同卡同栈原生 vLLM-Ascend，再挑战已验证最佳版。基于最慢 rank 对比按专家聚合、通信与计算流水、权重预取、同步、布局及指令缓存。每次重过跨层数值与质量、TTFT/TPOT P95、真实多卡和逐 rank 单 launch 检查。未给绝对目标就持续搜索到预算结束。"
+      "goal": "以每卡 B64 的 DP8/TP1/EP8 为主验收点。用同卡同栈原生 vLLM-Ascend 标定首个合格版本。后续先挑战当前最佳候选，胜出后再复测原生。只在显著领先原生时标记 verified_service。基于最慢 rank 对比按专家聚合、通信与计算流水、权重预取、同步、布局及指令缓存。每次重过跨层数值与质量、TTFT/TPOT P95、真实多卡和逐 rank 单 launch 检查。未给绝对目标就持续搜索到预算结束。"
     }
   ]
 }

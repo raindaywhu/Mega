@@ -13,7 +13,6 @@ import subprocess as sp
 import sys
 import tarfile
 import tempfile
-import time
 from pathlib import Path
 
 
@@ -98,8 +97,12 @@ def develop(req, d, root, stack):
     results = {}
     os.environ["TASK_QUEUE_ENABLE"] = "0"
     os.environ["PYTHONPATH"] = str(d) + os.pathsep + os.environ.get("PYTHONPATH", "")
-    until = time.monotonic() + 390
-    for name in req["checks"]:
+    # Smoke-test the newest slice, run its predecessors, then repeat the same
+    # frozen candidate and driver with a fresh seed in a fresh test process.
+    current, *previous = reversed(req["checks"])
+    work = [(name, req["seed"]) for name in (current, *previous)]
+    work.append((current, req["fresh_seed"]))
+    for name, seed in work:
         if not name.isidentifier():
             raise ValueError("bad development stage name")
         norm = name == "norm40"
@@ -107,13 +110,14 @@ def develop(req, d, root, stack):
         marker = "RMS_RESULT=" if norm else "DEV_RESULT="
         if not (d / test).is_file():
             return dict(status="DEV_INCOMPLETE", detail="missing " + test)
-        if name == "l2_l3":
+        cross = name in ("l2_l3_kv", "l2_l3_attn", "l2_l3")
+        if cross:
             test = "_rsi_l2_l3.py"
         try:
             rc, log = call(
-                [sys.executable, test, str(device), str(req["seed"])],
+                [sys.executable, test, str(device), str(seed), *([name] if cross else [])],
                 d,
-                max(1, min(150, until - time.monotonic())),
+                150,
             )
         except TimeoutError:
             return dict(status="NPU_TIMEOUT", detail=name)
@@ -121,13 +125,13 @@ def develop(req, d, root, stack):
         if rc < 0 or any(e in log for e in ("507011", "aicore timeout", "device task exception")):
             return dict(status="NPU_RUNTIME_ERROR", detail=log[-1000:])
         if rc or len(reports) != 1:
-            return dict(status="DEV_FAIL", detail={"stage": name, "error": log[-2000:]})
+            return dict(status="DEV_FAIL", detail={"stage": name, "test_seed": seed, "error": log[-2000:]})
         try:
             info = json.loads(reports[0])
             if (
                 not isinstance(info, dict)
                 or type(info.get("cases")) is not int
-                or info["cases"] < (6 if norm else 3 if name == "l2_l3" else 2)
+                or info["cases"] < (6 if norm else 4 if cross else 2)
             ):
                 raise ValueError("invalid case count")
             layers = req["layer_checks"].get(name)
@@ -139,9 +143,13 @@ def develop(req, d, root, stack):
                 or not isinstance(info.get("limitations"), str)
             ):
                 raise ValueError("missing negative control, evidence or limitations")
-            results[name] = info
+            info["test_seed"] = seed
+            if name in results:
+                results[name]["recheck"] = info
+            else:
+                results[name] = info
         except ValueError as exc:
-            return dict(status="DEV_FAIL", detail={"stage": name, "error": str(exc)})
+            return dict(status="DEV_FAIL", detail={"stage": name, "test_seed": seed, "error": str(exc)})
     return dict(status="DEV_TESTS_PASS", detail=results, model_verified=False, trace_verified=False)
 
 
@@ -202,7 +210,9 @@ def execute(req):
                 "docs/MegaKernel_B64_EP8.md",
                 "tools/mega_route_replay.py",
                 "rsi/l2_l3.py",
+                "rsi/mpmd.py",
                 "rsi/SERVICE.md",
+                "docs/MEGAKERNEL_REVIEW.md",
             )
             .decode()
             .splitlines()

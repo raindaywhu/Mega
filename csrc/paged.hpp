@@ -713,130 +713,129 @@ __aicore__ inline void team_boundary() {
     }
 }
 
+// Exactly one (token, head-group) tile. All three lanes must call this for the
+// same team. The local rendezvous retires scratch, not cross-block GM writes.
+// Caller owns asc_init(), team assignment and the layer publication protocol.
 template<class Plan, unsigned Rows, bool Packed = false>
-__global__ __mix__(1,2) __schedmode__(1) void paged(
+__aicore__ inline void paged_team_body(
     __gm__ bfloat16_t* q, __gm__ bfloat16_t* cmp, __gm__ bfloat16_t* win, __gm__ int32_t* slots,
-    __gm__ float* sink, __gm__ bfloat16_t* zero, __gm__ float* out, unsigned teams, unsigned groups,
+    __gm__ float* sink, __gm__ bfloat16_t* zero, __gm__ float* out, unsigned team, unsigned groups,
     unsigned count, unsigned cmp_rows,unsigned win_rows,float scale,
     unsigned cmp_width=0, unsigned win_width=0) {
-    asc_init();
     if constexpr (!Packed) { (void)cmp_width; (void)win_width; }
     constexpr bool Dual = Rows == 64;
     constexpr unsigned G = Dual ? Rows / 2 : Rows;
     constexpr unsigned M = G < 16 ? 16 : G;
-    const unsigned grid=static_cast<unsigned>(block_num);
-    for (unsigned team=static_cast<unsigned>(block_idx); team<teams; team+=grid) {
-        auto* selected=slots+static_cast<uint64_t>(team/groups)*count*N;
-        const unsigned tail=count-1;
-        const unsigned bound=tail_bound(tail,cmp_rows,win_rows);
-        if ASC_IS_AIC {
+    auto* selected=slots+static_cast<uint64_t>(team/groups)*count*N;
+    const unsigned tail=count-1;
+    const unsigned bound=tail_bound(tail,cmp_rows,win_rows);
+    if ASC_IS_AIC {
+#ifdef MEGA_HOST_TEST
+        const bool tail_live=live_gm(selected,tail,bound);
+#else
+        asc_sync_intra_wait(PIPE_S,0);
+        const bool tail_live=out[static_cast<uint64_t>(team)*Rows*D]!=0.f;
+#endif
+        const unsigned active=tail_live ? count : count-1;
+#ifndef MEGA_HOST_TEST
+        if constexpr (Packed) {
+            asc_sync_intra_wait(PIPE_MTE1, BANK+4);
+        } else {
+            load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,G,M);
+            if constexpr (Dual)
+                load_nz(BUF(__cbuf__,bfloat16_t,L1Q1),q+team*Rows*D+G*D,G,M);
+            FENCE(PIPE_MTE2,PIPE_MTE1);
+        }
+#else
+        load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,G,M);
+        if constexpr (Dual) {
+            load_nz(BUF(__cbuf__,bfloat16_t,L1Q1),q+team*Rows*D+G*D,G,M);
+        }
+        FENCE(PIPE_MTE2,PIPE_MTE1);
+#endif
+        const unsigned plan_count = Dual ? 2*count : active;
+        const unsigned issue_count = Dual ? 2*active : active;
+        for (unsigned i=0; i<plan_count; i+=2) {
+            Plan::template issue<Rows>(i,issue_count);
+            if constexpr (Plan::drain)
+                if (!Dual || (i >> 1) < active) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
+        }
+    }
+    if ASC_IS_AIV {
+        if (asc_get_sub_block_id()==0) {
+            asc_copy_gm2ub_align(BUF(__ubuf__,float,Layout<Rows>::Sink),sink+(team%groups)*Rows,Rows*4);
 #ifdef MEGA_HOST_TEST
             const bool tail_live=live_gm(selected,tail,bound);
 #else
-            asc_sync_intra_wait(PIPE_S,0);
-            const bool tail_live=out[static_cast<uint64_t>(team)*Rows*D]!=0.f;
+            auto* idx=BUF(__ubuf__,int32_t,Layout<Rows>::Mask+512);
+            auto* flag=BUF(__ubuf__,float,Layout<Rows>::Mask);
+            asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
+            FENCE(PIPE_MTE2,PIPE_V);
+            live_vec(idx,flag,static_cast<int32_t>(bound));
+            FENCE(PIPE_V,PIPE_S);
+            const bool tail_live=flag[0]>0.f;
+            flag[0]=tail_live ? 1.f : 0.f;
+            FENCE(PIPE_S,PIPE_MTE3);
+            asc_copy_ub2gm_align(out+static_cast<uint64_t>(team)*Rows*D,flag,32);
+            asc_sync_intra_arrive(PIPE_MTE3,0);
 #endif
             const unsigned active=tail_live ? count : count-1;
+            VectorContext<Rows> v{selected,cmp_rows,win_rows,scale,active};
+            const unsigned consume_count = Dual ? 2*count : count;
+            for (unsigned i=0; i<consume_count; i+=2) {
+                Plan::consume(v,i,consume_count);
+                if constexpr (Plan::drain) {
+                    if (!Dual || (i >> 1) < active) {
+                        FENCE(PIPE_V,PIPE_MTE3);
+                        asc_sync_intra_arrive(PIPE_MTE3,DONE_PAIR);
+                    }
+                }
+            }
 #ifndef MEGA_HOST_TEST
             if constexpr (Packed) {
-                asc_sync_intra_wait(PIPE_MTE1, BANK+4);
-            } else {
-                load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,G,M);
-                if constexpr (Dual)
-                    load_nz(BUF(__cbuf__,bfloat16_t,L1Q1),q+team*Rows*D+G*D,G,M);
-                FENCE(PIPE_MTE2,PIPE_MTE1);
-            }
-#else
-            load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,G,M);
-            if constexpr (Dual) {
-                load_nz(BUF(__cbuf__,bfloat16_t,L1Q1),q+team*Rows*D+G*D,G,M);
-            }
-            FENCE(PIPE_MTE2,PIPE_MTE1);
-#endif
-            const unsigned plan_count = Dual ? 2*count : active;
-            const unsigned issue_count = Dual ? 2*active : active;
-            for (unsigned i=0; i<plan_count; i+=2) {
-                Plan::template issue<Rows>(i,issue_count);
-                if constexpr (Plan::drain)
-                    if (!Dual || (i >> 1) < active) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
-            }
-        }
-        if ASC_IS_AIV {
-            if (asc_get_sub_block_id()==0) {
-                asc_copy_gm2ub_align(BUF(__ubuf__,float,Layout<Rows>::Sink),sink+(team%groups)*Rows,Rows*4);
-#ifdef MEGA_HOST_TEST
-                const bool tail_live=live_gm(selected,tail,bound);
-#else
-                auto* idx=BUF(__ubuf__,int32_t,Layout<Rows>::Mask+512);
-                auto* flag=BUF(__ubuf__,float,Layout<Rows>::Mask);
-                asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
-                FENCE(PIPE_MTE2,PIPE_V);
-                live_vec(idx,flag,static_cast<int32_t>(bound));
-                FENCE(PIPE_V,PIPE_S);
-                const bool tail_live=flag[0]>0.f;
-                flag[0]=tail_live ? 1.f : 0.f;
-                FENCE(PIPE_S,PIPE_MTE3);
-                asc_copy_ub2gm_align(out+static_cast<uint64_t>(team)*Rows*D,flag,32);
-                asc_sync_intra_arrive(PIPE_MTE3,0);
-#endif
-                const unsigned active=tail_live ? count : count-1;
-                VectorContext<Rows> v{selected,cmp_rows,win_rows,scale,active};
-                const unsigned consume_count = Dual ? 2*count : count;
-                for (unsigned i=0; i<consume_count; i+=2) {
-                    Plan::consume(v,i,consume_count);
-                    if constexpr (Plan::drain) {
-                        if (!Dual || (i >> 1) < active) {
-                            FENCE(PIPE_V,PIPE_MTE3);
-                            asc_sync_intra_arrive(PIPE_MTE3,DONE_PAIR);
-                        }
-                    }
-                }
-#ifndef MEGA_HOST_TEST
-                if constexpr (Packed) {
-                    if constexpr (Dual) {
-                        for (unsigned s=0; s<2; ++s)
-                            unpermute_state_vf(BUF(__ubuf__,float,
-                                Layout<Rows>::State+s*Layout<Rows>::StateBytes),G);
-                    } else {
-                        unpermute_state_vf(BUF(__ubuf__,float,Layout<Rows>::State),Rows);
-                    }
-                }
-#endif
-                FENCE(PIPE_V,PIPE_MTE3);
                 if constexpr (Dual) {
-                    for (unsigned s=0; s<2; ++s) {
-                        asc_copy_ub2gm_align(out+team*Rows*D+s*G*D,
-                            BUF(__ubuf__,float,Layout<Rows>::State+s*Layout<Rows>::StateBytes),G*D*4);
-                    }
+                    for (unsigned s=0; s<2; ++s)
+                        unpermute_state_vf(BUF(__ubuf__,float,
+                            Layout<Rows>::State+s*Layout<Rows>::StateBytes),G);
                 } else {
-                    asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,Layout<Rows>::State),Rows*D*4);
-                }
-            } else {
-#ifdef MEGA_HOST_TEST
-                const bool tail_live=live_gm(selected,tail,bound);
-#else
-                auto* idx=BUF(__ubuf__,int32_t,0);
-                auto* flag=BUF(__ubuf__,float,512);
-                asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
-                FENCE(PIPE_MTE2,PIPE_V);
-                live_vec(idx,flag,static_cast<int32_t>(bound));
-                FENCE(PIPE_V,PIPE_S);
-                const bool tail_live=flag[0]>0.f;
-#endif
-                const unsigned active=tail_live ? count : count-1;
-                if constexpr (!Packed) {
-                    stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,active);
-                } else {
-#ifndef MEGA_HOST_TEST
-                    prepare_q_rows(q,team,Rows,G,Dual,M);
-                    stage_pages_packed<Plan::depth>(
-                        reinterpret_cast<__gm__ uint8_t*>(cmp),reinterpret_cast<__gm__ uint8_t*>(win),
-                        reinterpret_cast<__gm__ uint8_t*>(zero),selected,cmp_rows,win_rows,active,
-                        cmp_width,win_width);
-#endif
+                    unpermute_state_vf(BUF(__ubuf__,float,Layout<Rows>::State),Rows);
                 }
             }
+#endif
+            FENCE(PIPE_V,PIPE_MTE3);
+            if constexpr (Dual) {
+                for (unsigned s=0; s<2; ++s) {
+                    asc_copy_ub2gm_align(out+team*Rows*D+s*G*D,
+                        BUF(__ubuf__,float,Layout<Rows>::State+s*Layout<Rows>::StateBytes),G*D*4);
+                }
+            } else {
+                asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,Layout<Rows>::State),Rows*D*4);
+            }
+        } else {
+#ifdef MEGA_HOST_TEST
+            const bool tail_live=live_gm(selected,tail,bound);
+#else
+            auto* idx=BUF(__ubuf__,int32_t,0);
+            auto* flag=BUF(__ubuf__,float,512);
+            asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
+            FENCE(PIPE_MTE2,PIPE_V);
+            live_vec(idx,flag,static_cast<int32_t>(bound));
+            FENCE(PIPE_V,PIPE_S);
+            const bool tail_live=flag[0]>0.f;
+#endif
+            const unsigned active=tail_live ? count : count-1;
+            if constexpr (!Packed) {
+                stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,active);
+            } else {
+#ifndef MEGA_HOST_TEST
+                prepare_q_rows(q,team,Rows,G,Dual,M);
+                stage_pages_packed<Plan::depth>(
+                    reinterpret_cast<__gm__ uint8_t*>(cmp),reinterpret_cast<__gm__ uint8_t*>(win),
+                    reinterpret_cast<__gm__ uint8_t*>(zero),selected,cmp_rows,win_rows,active,
+                    cmp_width,win_width);
+#endif
+            }
         }
-        team_boundary();
     }
+    team_boundary();
 }

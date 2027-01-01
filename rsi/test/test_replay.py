@@ -40,3 +40,14 @@ def test_trace_rejects_duplicate_record(tmp_path, monkeypatch, capsys):
     trace.write_text(row * 2)
     with pytest.raises(ValueError, match="duplicate step"):
         replay.main()
+
+
+def test_coalesced_full_tiles_before_last_wave():
+    r = [[[0, 1, 2, 3, 4, 5]] * 24] + [[] for _ in range(7)]
+    data = replay.replay(r, 3, 16)
+    assert data["visits"] == 18 and data["tiled_visits"] == 12
+    assert data["ready_rows_before_last_wave"] == 16 * 6
+    assert replay.replay(r, 2, 16)["ready_rows_before_last_wave"] == 0
+    assert replay.replay([[] for _ in range(8)], 3)["ready_rows_before_last_wave"] == 0
+    with pytest.raises(ValueError, match="tile size"):
+        replay.replay(r, 3, 0)

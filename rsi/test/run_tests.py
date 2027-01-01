@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ssh.chmod(0o700)
     env["PATH"] = str(d) + os.pathsep + env["PATH"]
     waiting = run(d / "default", 1, via="ssh")
-    assert waiting["next_gate"] == "l2_l3" and waiting["status"] == "WAIT_ASSIGNED_DEVICE"
+    assert waiting["next_gate"] == "l2_l3_kv" and waiting["status"] == "WAIT_ASSIGNED_DEVICE"
     assert waiting["round"] == 0
     print("PASS first development gate is L2 -> L3, no proxy fallback")
     # Keep the optional proxy regression isolated from the default campaign.

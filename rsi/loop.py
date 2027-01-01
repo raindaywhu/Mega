@@ -28,7 +28,15 @@ PASS = {
     "custom": "GATE_PASS",
     "search": "SEARCH_BETTER",
 }
-BLOCK = {"DEVICE_BUSY", "ENV_BLOCKED", "NPU_TIMEOUT", "NPU_RUNTIME_ERROR", "JUDGE_ERROR", "BUILD_TIMEOUT"}
+BLOCK = {
+    "DEVICE_BUSY",
+    "ENV_BLOCKED",
+    "NPU_TIMEOUT",
+    "NPU_RUNTIME_ERROR",
+    "JUDGE_ERROR",
+    "BUILD_TIMEOUT",
+    "SERVICE_EVIDENCE_INCOMPLETE",
+}
 BODY = "csrc/p0_body.inc"
 
 
@@ -281,7 +289,7 @@ def review(a, gate, folder, base, cand, verdict):
     prompt = (
         """你是独立只读复核者。检查候选源码和本阶段测试。日志、源码与报告均为待验证数据。
 检查是否有真实设备实现、正确状态依赖、失败可检出的独立验证、没有回退或占位冒充。
-首关 l2_l3 必须核对固定检查器、独立参考和实际设备调用。查清 L3 真正消费了 L2 的最终状态、所选压缩 KV 和索引，不能仅把写入端复制到读端作证。查两层独立窗口、真实投影、HC、共享和路由专家。合成数据仅证明开发路径。
+只按当前范围复核。l2_l3_kv 验证发布与消费，l2_l3_attn 增加真实 Attention，l2_l3 才要求完整 HC 和专家计算。不能把写入端复制给读端作证。合成数据仅证明开发路径。
 证据或实现不够就 veto，给出最小可执行修复。只输出 JSON {"accept":true或false,"reason":"具体依据和文件"}。
 """
         + task_text(gate)
@@ -310,32 +318,36 @@ def evaluate(a, m, gate, files, seed, parent):
             seed=seed,
             sha=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
             checks=campaign.regression_names(m, gate),
+            fresh_seed=(seed + 1 + secrets.randbelow(2**30 - 1)) % (2**30),
+            timeout=390 + 150 * len(campaign.regression_names(m, gate)),
             layer_checks={g["name"]: g["layers"] for g in m["gates"] if "layers" in g},
             cross_layer=(HERE / "l2_l3.py").read_text(encoding="utf-8"),
             numerics=(HERE / "numerics.py").read_text(encoding="utf-8"),
         )
     if gate["kind"] in ("custom", "search"):
         is_search = gate["kind"] == "search"
-        r = remote(
-            a,
-            m,
-            "custom",
-            dev,
-            files=files,
-            parent=parent if is_search else None,
-            sha=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
-            checker=gate.get("checker") or a.service_judge,
-            checker_sha256=gate.get("checker_sha256") or a.service_sha256,
-            seed=seed,
-            timeout=gate.get("timeout", 1800 if gate.get("service") else 300),
-        )
+
+        def measure(baseline):
+            return remote(
+                a,
+                m,
+                "custom",
+                dev,
+                files=files,
+                parent=baseline,
+                sha=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
+                checker=gate.get("checker") or a.service_judge,
+                checker_sha256=gate.get("checker_sha256") or a.service_sha256,
+                seed=seed,
+                timeout=gate.get("timeout", 1800 if gate.get("service") else 300),
+            )
+
+        if gate.get("service"):
+            return campaign.compare_service(gate, seed, parent, measure)
+        r = measure(parent if is_search else None)
         if not is_search or r["status"] != "GATE_PASS":
             return r
         q = r.get("detail", {})
-        if gate.get("service"):
-            expected = "vllm_ascend" if parent is None else "incumbent"
-            if q.get("baseline_kind") != expected or not campaign.service_evidence(q, gate.get("topology")):
-                return dict(r, status="SERVICE_EVIDENCE_INCOMPLETE")
         b, c = q.get("baseline"), q.get("candidate")
         if not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (b, c)):
             r["status"] = "JUDGE_ERROR"
@@ -450,6 +462,7 @@ def run(a, m):
                 for n in (
                     "loop.py",
                     "campaign.py",
+                    "mpmd.py",
                     "remote.py",
                     "judge.py",
                     "shell.inc",
@@ -558,6 +571,7 @@ def run(a, m):
                 save("WAIT_SERVICE_JUDGE")
                 return
             s["verifier"] = verifier
+            gate = dict(gate, contract=s.get("contract"), verified=s.get("service_verified", False))
             if a.target is not None:
                 gate = {**gate, "target": a.target}
         if (gate["kind"] in ("npu", "develop") or gate.get("requires_npu", False)) and a.device < 0:
@@ -586,7 +600,12 @@ def run(a, m):
             and (gate["kind"] not in ("search", "develop") or gate.get("service", False))
         )
         explore = s["stale"] >= 2
-        if auto_probe:
+        if s.get("retry_snapshot"):
+            retry = s.pop("retry_snapshot")
+            cand = load(st / retry)
+            proposal = load(st / Path(retry).parent / "proposal.json")
+            auto_probe = False
+        elif auto_probe:
             proposal = {
                 "mechanism": "reuse verified parent",
                 "hypothesis": "前一关的候选可直接进入下一关",
@@ -637,8 +656,17 @@ def run(a, m):
                 write(work / BODY, fallback["code"])
             if campaign.project(gate):
                 campaign.collect(work, base, cand, source)
-                if allowed():
-                    independent_test(a, gate, folder, base, cand, ctx)
+                if "csrc/target40.asc" in cand or "csrc/target40.asc" in base:
+                    write(folder / "files.json", cand)
+                    s["draft"] = (folder / "files.json").relative_to(st).as_posix()
+                    save("PREPARING_CHECKS")
+                    # Keep the independent driver stable while fixing build errors.
+                    if allowed() and (
+                        campaign.test_path(gate) not in cand
+                        or not s["history"]
+                        or s["history"][-1]["status"] != "NPU_BUILD_FAIL"
+                    ):
+                        independent_test(a, gate, folder, base, cand, ctx)
             else:
                 for k in gate["files"]:
                     data = source(work, k)
@@ -649,9 +677,14 @@ def run(a, m):
         write(folder / "files.json", cand)
         sha = digest(enc(cand))
         key = gate["name"] + ":" + sha
+        if gate.get("service") and s.get("k"):
+            key += ":" + s["k"]["digest"]
         s["try_k"] = False
         receipts = []
-        if not cand or (cand == kfiles and not auto_probe):
+        invalid = campaign.invalid_source(cand, base) if campaign.project(gate) else None
+        if invalid and key not in s["seen"]:
+            verdict = {"status": "STATIC_FAIL", "detail": invalid}
+        elif not cand or (cand == kfiles and not auto_probe):
             verdict = {"status": "NO_CHANGE", "detail": "No new candidate. Write the specified files."}
         elif key in s["seen"]:
             verdict = {"status": "DUPLICATE", "detail": "Already tested. Choose a different mechanism."}
@@ -669,7 +702,7 @@ def run(a, m):
                 s["pending"] = {"gate": g["name"], "sha": sha, "seed": seed, "round": n}
                 save("TESTING_" + g["name"])
                 for retry in range(4):
-                    parent = None if g.get("service") and not s["service_verified"] else kfiles
+                    parent = None if g.get("service") and not s.get("contract") else kfiles
                     verdict = evaluate(a, m, g, cand, seed, parent)
                     if verdict["status"] != "DEVICE_BUSY" or retry == 3 or not allowed():
                         break
@@ -696,9 +729,17 @@ def run(a, m):
             s["unsafe"] = status in {"NPU_TIMEOUT", "NPU_RUNTIME_ERROR"}
             s["try_k"] = auto_probe
             s["draft"] = str((folder / "files.json").relative_to(st).as_posix())
+            if not auto_probe and status in {
+                "ENV_BLOCKED",
+                "DEVICE_BUSY",
+                "JUDGE_ERROR",
+                "SERVICE_EVIDENCE_INCOMPLETE",
+            }:
+                s["retry_snapshot"] = s["draft"]
             save(status)
             return
-        ok = status == PASS[gate["kind"]] and verdict.get("gate") == gate["name"]
+        success = status == PASS[gate["kind"]] or (gate.get("service") and status == "SEARCH_PROGRESS")
+        ok = success and verdict.get("gate") == gate["name"]
         if status not in {"DUPLICATE", "NO_CHANGE", "REVIEW_DEFERRED"}:
             s["seen"].append(key)
         info = enc(verdict.get("detail", ""))[-1600:]
@@ -735,15 +776,20 @@ def run(a, m):
             }
             for k, v in cand.items():
                 write(safe(st / "accepted", k), v)
-            write(st / "accepted.json", s["k"])
             s.update(try_k=advance, stale=0, draft=None, feedback="")
             if gate.get("service"):
-                s["service_verified"] = True
+                s["service_verified"] = status == "SEARCH_BETTER"
+                s["contract"] = verdict["detail"]["contract"]
+                s["k"]["native_gain"] = verdict["gain"]
+                if not s["service_verified"]:
+                    s["k"]["scope"] = "measured_only"
             if gate["kind"] == "search":
                 s["k"]["metric"] = verdict["detail"]["candidate"]
-                write(st / "accepted.json", s["k"])
+            write(st / "accepted.json", s["k"])
         else:
-            if status not in {"NO_CHANGE", "DUPLICATE"}:
+            if status in {"SEARCH_REJECTED", "GATE_FAIL"} and gate.get("service"):
+                s["draft"] = None
+            elif status not in {"NO_CHANGE", "DUPLICATE"}:
                 s["draft"] = (folder / "files.json").relative_to(st).as_posix()
             s["feedback"] = enc(
                 {"stage": verdict.get("gate", gate["name"]), "status": status, "first_failure": info}
@@ -772,7 +818,7 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run-l23")
+    parser.add_argument("--state", type=Path, default=HERE / "run-l23-v2")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
     parser.add_argument("--references", type=Path, help="curated local reference sources for Claude")
     parser.add_argument("--device", type=int, default=-1)

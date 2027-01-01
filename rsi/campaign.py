@@ -1,11 +1,20 @@
 """The production track is deliberately distinct from the integer proxy."""
 
+import json
 import math
 from pathlib import Path
 
+if __package__:
+    from . import mpmd
+else:
+    import mpmd
+
+PLAN = "mega/target40/mpmd.json"
 HERE = Path(__file__).resolve().parent
 SOURCES = [
+    PLAN,
     "csrc/target40.asc",
+    "csrc/attention_device.hpp",
     "csrc/paged.hpp",
     "csrc/dual_bank.asc",
     "mega/attention.py",
@@ -50,7 +59,7 @@ def test_path(g):
 def brief(g):
     if not project(g):
         return g["goal"]
-    protocol = "l2_l3.md" if g["name"] == "l2_l3" else "regression.md"
+    protocol = "l2_l3.md" if g["name"] in ("l2_l3_kv", "l2_l3_attn", "l2_l3") else "regression.md"
     return (
         g["goal"]
         + "\n"
@@ -76,6 +85,25 @@ def collect(work, base, candidate, read):
         source = read(work, name)
         if source is not None and (name in candidate or source != base.get(name)):
             candidate[name] = source
+
+
+def invalid_source(cand, base=None):
+    """Reject malformed code before allocating time on a board."""
+    files = {**(base or {}), **cand}
+    if not files.get("csrc/target40.asc", "").strip():
+        return "missing csrc/target40.asc"
+    if PLAN in files:
+        try:
+            mpmd.verify(json.loads(files[PLAN]))
+        except (ValueError, RecursionError) as exc:
+            return f"{PLAN}: {exc}"
+    for path, text in cand.items():
+        if path.endswith(".py"):
+            try:
+                compile(text, path, "exec", dont_inherit=True)
+            except SyntaxError as exc:
+                return f"{path}:{exc.lineno}: {exc.msg}"
+    return None
 
 
 def stages_to_run(mission, depth, auto):
@@ -158,4 +186,92 @@ def service_evidence(q, topology=None):
         and proof.get("pairing") == "ABBA"
         and type(proof.get("pairs")) is int
         and proof["pairs"] >= 2
+    )
+
+
+def paired_result(q, gate, baseline_kind, seed):
+    """Check trusted-judge identity and recompute scores from matched ABBA blocks."""
+    from statistics import median
+
+    if not service_evidence(q, gate["topology"]) or q.get("baseline_kind") != baseline_kind:
+        raise ValueError("invalid rank, deployment, SLO or baseline proof")
+    p = q["proof"]
+    if type(q.get("seed")) is not int or q["seed"] != seed:
+        raise ValueError("evaluation seed mismatch")
+    if (
+        q.get("passed") is not True
+        or q.get("guards_passed") is not True
+        or p.get("holdout_passed") is not True
+        or type(q.get("paired_significant")) is not bool
+    ):
+        raise ValueError("missing guard, significance or independent holdout result")
+    for value in (q.get("evidence"), p.get("workload_id")):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("expected nonempty evidence and workload IDs")
+    contract = [p["workload_id"], p["ttft_limit_ms"], p["tpot_limit_ms"]]
+    if gate.get("contract") is not None and gate["contract"] != contract:
+        raise ValueError("workload or SLO drift")
+    blocks = q.get("abba")
+    if not isinstance(blocks, list) or len(blocks) != p["pairs"]:
+        raise ValueError("supply one raw ABBA quadruple per pair")
+    a, b = [], []
+    for row in blocks:
+        if (
+            not isinstance(row, list)
+            or len(row) != 4
+            or not all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in row)
+        ):
+            raise ValueError("invalid ABBA samples")
+        a.append((row[0] + row[3]) / 2)
+        b.append((row[1] + row[2]) / 2)
+    baseline, candidate = median(a), median(b)
+    for name, value in (("baseline", baseline), ("candidate", candidate)):
+        if type(q.get(name)) not in (int, float) or not math.isclose(value, q[name], rel_tol=1e-6):
+            raise ValueError(f"{name} disagrees with raw ABBA")
+    gain = candidate / baseline - 1
+    paired = median(y / x - 1 for x, y in zip(a, b, strict=True))
+    won = q["paired_significant"] and min(paired, gain) > gate["min_gain"]
+    return dict(
+        baseline=baseline,
+        candidate=candidate,
+        gain=gain,
+        paired_gain=paired,
+        won=won,
+        contract=contract,
+        evidence=q["evidence"],
+        baseline_kind=baseline_kind,
+    )
+
+
+def compare_service(gate, seed, parent, measure):
+    """Track correct progress below native without declaring a native win."""
+    trials = []
+    contract = gate.get("contract")
+    for baseline in (parent, None) if parent is not None else (None,):
+        result = measure(baseline)
+        if result["status"] != "GATE_PASS":
+            return dict(result, prior_trials=trials)
+        kind = "incumbent" if baseline is not None else "vllm_ascend"
+        q = result["detail"]
+        try:
+            score = paired_result(q, dict(gate, contract=contract), kind, seed)
+            if trials and trials[0]["evidence"] == score["evidence"]:
+                raise ValueError("reused evidence for distinct baselines")
+        except (ValueError, OverflowError) as error:
+            return dict(status="SERVICE_EVIDENCE_INCOMPLETE", detail=str(error), trials=trials + [q])
+        contract = score["contract"]
+        trials.append(q)
+        if baseline is not None and not score["won"]:
+            return dict(status="SEARCH_REJECTED", detail=score, trials=trials)
+    # The last receipt is always a contemporaneous comparison against native.
+    verified = score["won"]
+    status = (
+        "SEARCH_BETTER" if verified else ("SEARCH_REJECTED" if gate.get("verified") else "SEARCH_PROGRESS")
+    )
+    return dict(
+        status=status,
+        detail=score,
+        trials=trials,
+        gain=score["gain"],
+        target_met=verified and "target" in gate and score["candidate"] >= gate["target"],
     )

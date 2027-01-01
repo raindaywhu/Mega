@@ -6,7 +6,7 @@
 
 ## 从旧任务切换
 
-本版新起点是 L2→L3，默认目录为 `rsi/run-l23/`。保留旧版 `rsi/run/` 的候选和回执，不要复制旧 state.json 或沿用旧任务。若旧控制器仍在运行，先通过旧工作树或显式 `python3 rsi/loop.py stop --state rsi/run` 请求停止，等待已发起的作业退出再使用同一张卡。新任务中断后一直使用新目录与固定提交续跑。独立工作树可避免正在运行的控制器读到更新中的脚本。
+本版新起点是 L2→L3，默认目录为 `rsi/run-l23-v2/`。保留旧版 `rsi/run-l23/` 和 `rsi/run/` 的候选和回执，不要复制旧 state.json 或沿用旧任务。若旧控制器仍在运行，先通过旧工作树或显式 `python3 rsi/loop.py stop --state rsi/run-l23` 请求停止，状态目录按实际旧任务选择，等待已发起的作业退出再使用同一张卡。新任务中断后一直使用新目录与固定提交续跑。独立工作树可避免正在运行的控制器读到更新中的脚本。
 
 ## 给本地 Agent 的入口
 
@@ -22,25 +22,29 @@ python3 rsi/loop.py start --ssh lab950 --repo /srv/test/Mega --env /srv/test/act
 python3 rsi/loop.py status
 ```
 
-`start` 在本地后台运行，保证电脑不休眠。受管终端会清理子进程时改用前台 `run` 并由本地进程管理工具托管。两者择一。只出现 PID 不能说明首轮成功。检查控制器进程、`rsi/run-l23/controller.log` 和 `STATUS.json` 是否持续推进。默认运行目录为本地 `rsi/run-l23/`，可用 `--state` 指定其他私有目录，在所有命令中保持一致。默认时长 6 小时、总轮次 24，示例的 8 小时和 50 轮只是一批实验预算。每次模型调用默认最多 900 秒，可用 `--turn-seconds` 调整。模型沿用 CLI 配置，也可显式传 `--model` 和 `--claude`。
+`start` 在本地后台运行，保证电脑不休眠。受管终端会清理子进程时改用前台 `run` 并由本地进程管理工具托管。两者择一。只出现 PID 不能说明首轮成功。检查控制器进程、`rsi/run-l23-v2/controller.log` 和 `STATUS.json` 是否持续推进。默认运行目录为本地 `rsi/run-l23-v2/`，可用 `--state` 指定其他私有目录，在所有命令中保持一致。默认时长 6 小时、总轮次 24，示例的 8 小时和 50 轮只是一批实验预算。每次模型调用默认最多 900 秒，可用 `--turn-seconds` 调整。模型沿用 CLI 配置，也可显式传 `--model` 和 `--claude`。
 
 建议启动前准备独立目录并给 doctor、start 和后续恢复命令加 `--references <本地目录>`。优先选取 [TPOT41 的全层设备函数](../docs/WORK_PLAN.md)、pypto-lib 的模型配置、HC/Engram 与层组实现，以及实际部署版本 vLLM-Ascend 的模型、量化和 Attention 代码。在目录内用 Markdown 注明版本与生效条件。仅收录允许模型阅读的 UTF-8 源码或 Markdown，排除隐藏文件、符号链接和整仓，最多 300 个文件、8 MiB。资料随各会话工作区提供，不作为候选上传到服务器。内容摘要随任务冻结。
 
 ## 任务如何继续
 
-[默认任务](mission.json)共有 10 个阶段。首轮即要求分配设备。未提供设备时保持在 l2_l3 并报告 WAIT_ASSIGNED_DEVICE。旧 `probe.json` 只供显式诊断。控制器将[设备设计](../docs/MegaKernel_B64_EP8.md)、首关检查器、服务协议以及[路由工具](../tools/mega_route_replay.py)自动放入子会话的源码快照。
+[默认任务](mission.json)共有 12 个阶段。首轮即要求分配设备。未提供设备时保持在 l2_l3_kv 并报告 WAIT_ASSIGNED_DEVICE。旧 `probe.json` 只供显式诊断。控制器将[实践复核](../docs/MEGAKERNEL_REVIEW.md)、[设备设计](../docs/MegaKernel_B64_EP8.md)、首关检查器、服务协议以及[路由工具](../tools/mega_route_replay.py)自动放入子会话的源码快照。
 
 | 阶段 | 要验证的计算 |
 | --- | --- |
+| l2_l3_kv | 从真实 C2 压缩和 TopK 开始，验证 L2 发布、L3 读取和独立窗口 |
+| l2_l3_attn | 在上述依赖上接入两层投影与真实 Attention |
 | l2_l3 | 真实 L2 Full 生产压缩 KV、索引和状态，L3 Reuse 消费。两层各自完成窗口、投影、HC、Attention、共享和路由专家 |
 | l0_l3 → l14 → l19_l25 → l37_l39 | 依次运行 L0–3、L13–15、L19–25、L37–39，覆盖 Engram、压缩来源、重选和末层状态 |
 | exchange40 → backbone40 | 设备内 EP 收发、按专家整批聚合、代次同步、L0–39 完整数学，逐 rank 采集启动证据 |
 | generation → service | embedding、LM Head、采样、草稿、校验、提交与回滚，接 checkpoint 及真实服务。区分分段与全层版本 |
-| throughput | 每卡 B64、DP8/TP1/EP8。首轮用原生 vLLM-Ascend，之后挑战已验证最佳版。未给目标值就在预算内持续搜索 |
+| throughput | 每卡 B64、DP8/TP1/EP8。首轮用原生 vLLM-Ascend，之后先挑战当前最佳候选，胜出再复测原生。未给目标值就在预算内持续搜索 |
 
-每轮启动新 CLI 会话。规划者给出可证伪假设，开发者在[公共协议](develop.md)约定的路径写代码，独立测试者按[首关协议](l2_l3.md)或[后续协议](regression.md)写当前测试。首关由[固定检查器](l2_l3.py)核对 NPU 观察点和独立 CPU 参考，执行基准、改变 L2、原地址恢复并注入陈旧读数。后续修改都重跑此前数值测试。独立只读复核可以否决通过，无法覆盖失败。开发阶段均标为 development_only。只能由[独立服务评测](SERVICE.md)设置 service_verified。
+每轮启动新 CLI 会话。规划者给出可证伪假设，开发者在[公共协议](develop.md)约定的路径写代码，独立测试者按[首关协议](l2_l3.md)或[后续协议](regression.md)写当前测试。前三关由[固定检查器](l2_l3.py)核对 NPU 观察点和独立 CPU 参考，执行基准、改变 L2、原地址恢复和空压缩，并注入陈旧读数。提交了 `mega/target40/mpmd.json` 时先做静态冲突检查。构建后先跑当前关，倒序复跑前置关，再用相同代码和驱动换种子复测当前关。换种子不能替代独立留出集。独立只读复核可以否决通过，无法覆盖失败。开发阶段均标为 development_only。只能由[独立服务评测](SERVICE.md)设置 service_verified。
 
-在仓库根目录执行 `python3 tools/mega_route_replay.py --batch 64 --samples 40 --waves 1 2 4` 复核分波代价。真实物理路由留在服务器，使用 `--input` 代替合成输入。估计的权重访问量不能作为实测 HBM 流量或服务收益。
+吞吐阶段的 `SEARCH_PROGRESS` 保存满足质量、时延和真实执行约束的实测起点或改进版，标记 `measured_only`。超过上版后须再次对比原生，只有显著领先才记 `SEARCH_BETTER` 与 `verified_service`。此前已领先的版本受到保护。看 `accepted.json` 的 scope、metric 和 native_gain 区分进度。现场评测器需按[新协议](SERVICE.md)给出留出集、工作负载 ID、原始 ABBA 数据和种子。收到 `SERVICE_EVIDENCE_INCOMPLETE` 时检查证据与评测配置，保留原始记录和待复测候选。已锁定的脚本或判据如需变化，换新状态。
+
+在仓库根目录执行 `python3 tools/mega_route_replay.py --batch 64 --samples 40 --waves 1 2 4 --tile-m 16` 复核分波代价。真实物理路由留在服务器，使用 `--input` 代替合成输入。估计的权重访问量不能作为实测 HBM 流量或服务收益。
 
 | 本地文件 | 交接时如何使用 |
 | --- | --- |

@@ -4,13 +4,15 @@
 
 **自主迭代**　[本地 Agent 交接指令](rsi/START.md)和[运行说明](rsi/README.md)可启动本地 Claude CLI 经 SSH 上板。默认任务从 [L2 Full → L3 Reuse 真实跨层计算](rsi/l2_l3.md)开始，扩展到 L0–39、跨卡通信、整步生成和吞吐对照。仓库尚未实现完整 40 层模型入口，开发检查点不能作为模型验收。
 
+**本轮修订**　[设计复核与实验顺序](docs/MEGAKERNEL_REVIEW.md)给出高吞吐调度依据。R28 已提取[可复用设备函数](csrc/attention_device.hpp)。RSI 分三步验证 L2→L3，加入[物理核与缓冲依赖检查](rsi/mpmd.py)，分别记录可继续开发的版本和实测领先原生的版本。旧任务请按[迁移说明](rsi/README.md)切换。
+
 **当前进度**　[Round 28](docs/round28.md) 的 H64 静态混合内核已支持直接读取滑窗 MXFP8 与压缩 MXFP4 页。两个 32 头半块共享一次 KV 搬入，AIC 和两个 AIV 分时复用各自的计算资源。B64、H64、TopK512 的 packed 内核 profiler 中位数为 66.18 µs，Event P50 为 88.76 µs。原生比较需要同卡重测。
 
 **本分支**　提供从两路逻辑索引、量化页表到 BF16 输出的配对测试，计入 Mega 的索引转换和输出转换。该接口只验证 Attention 子模块，不能代表一层完整 Decoder 或 40 层主干。
 
 | 入口 | 用途 |
 | --- | --- |
-| [RSI 任务](rsi/mission.json)和[服务评测协议](rsi/SERVICE.md) | 10 个阶段、数值回归、同卡配对、失败恢复和持续搜索 |
+| [RSI 任务](rsi/mission.json)和[服务评测协议](rsi/SERVICE.md) | 12 个阶段、跨层回归、同卡配对、失败恢复和持续搜索 |
 | [B64 / EP8 设备设计](docs/MegaKernel_B64_EP8.md)和[路由回放](tools/mega_route_replay.py) | 常驻混合入口、资源分时、按专家聚合和分波代价 |
 | [全层工作计划](docs/WORK_PLAN.md) | TPOT41 与 PyPTO 源码对照、40 层分工、资源复用、验证和交接 |
 | [Round 28 量化对照](docs/R28_TO_LAYER.md) | Attention 子模块的同卡三种子回归及指标边界 |
@@ -18,7 +20,7 @@
 | [早期 Attention 设计和源码对比](docs/design.md) | TPOT41、PyPTO 主仓、pypto-lib 与 vLLM-Ascend 的差异，吞吐假设和资源账本 |
 | [950DT 验证说明](docs/validation.md) | 编译、正确性、吞吐、真实数据回放、结果反馈 |
 | [调度生成器](plans/generate.py) 和 [生成结果](csrc/plans.inc) | 检查依赖，固化五种程序顺序 |
-| [设备入口](csrc/paged.hpp) 和 [计算及启动](csrc/dual_bank.asc) | AIV1 搬运、AIC 计算、AIV0 归并，无跨组屏障 |
+| [设备计算](csrc/paged.hpp) 和 [独立启动](csrc/dual_bank.asc) | AIV1 搬运、AIC 计算、AIV0 归并，无跨组屏障 |
 | [调用接口](mega/attention.py) 和 [回放适配](mega/replay.py) | 页表映射、绑定、参考计算、真实数据转换 |
 | [验证](mega/verify.py) 和 [离线选型](plans/rank.py) | 同形状对照，在时延预算内选择每批查询吞吐最高的方案 |
 

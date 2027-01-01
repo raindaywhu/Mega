@@ -24,7 +24,13 @@ SHAPES = {
     **{f"routes{i}": (6,) for i in (2, 3)},
 }
 LINKS = (("hc2", "in3"), ("kv2", "kv3_read"), ("topk2", "topk3_read"))
-CASES = ("base", "changed_l2", "restore")
+CASES = ("base", "changed_l2", "restore", "window_only")
+PUBLICATION = ("kv2", "kv3_read", "topk2", "topk3_read", "window2", "window3")
+STAGES = {
+    "l2_l3_kv": PUBLICATION,
+    "l2_l3_attn": (*PUBLICATION, "attn2", "attn3"),
+    "l2_l3": tuple(SHAPES),
+}
 REL_L2 = 0.025  # Per-row development bound only. Service quality is checked separately.
 
 
@@ -33,14 +39,20 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def check_case(actual, reference):
+def check_case(actual, reference, stage="l2_l3", window_only=False):
     import torch
 
-    require(set(actual) == set(reference) == set(SHAPES), "missing or unexpected tap")
-    batch = reference["hc2"].size(0)
+    fields = STAGES[stage]
+    require(set(actual) == set(fields), "missing or unexpected device tap")
+    require(set(reference) == {*fields, "cmp_len"}, "missing reference tap or logical length")
+    length = reference["cmp_len"]
+    require(length.ndim == 1 and length.dtype in (torch.int32, torch.int64), "bad cmp_len")
+    batch = length.numel()
     require(batch > 0, "empty cross-layer fixture")
+    require(bool((length == 0 if window_only else length > 0).all()), "invalid compressed length")
     peak = 0.0
-    for name, dims in SHAPES.items():
+    for name in fields:
+        dims = SHAPES[name]
         a, b = actual[name], reference[name]
         require(a.shape == b.shape == (batch, *dims), f"bad shape for {name}")
         if name.startswith(("routes", "topk")):
@@ -50,9 +62,19 @@ def check_case(actual, reference):
                 require(bool(((a >= 0) & (a < 384)).all()), f"expert range {name}")
                 require(bool((a.sort().values.diff() != 0).all()), f"duplicate expert in {name}")
             else:
-                require(bool((a[:, 0] >= 0).all()), f"no selected row in {name}")
+                valid = a >= 0
+                require(bool(((a >= -1) & (a < length[:, None])).all()), f"out of range {name}")
+                require(torch.equal(valid.sum(1), length.clamp_max(512)), f"wrong valid count {name}")
+                require(not bool((valid[:, 1:] & ~valid[:, :-1]).any()), f"padding hole in {name}")
+                ids = a.sort().values
+                require(
+                    not bool(((ids[:, 1:] == ids[:, :-1]) & (ids[:, 1:] >= 0)).any()),
+                    f"duplicate row in {name}",
+                )
             continue
         require(a.is_floating_point() and b.is_floating_point(), f"bad dtype for {name}")
+        if window_only and name in ("kv2", "kv3_read"):
+            require(not bool(torch.count_nonzero(a) or torch.count_nonzero(b)), "stale KV on empty path")
         x, y = a.float().flatten(1), b.float().flatten(1)
         error = (x - y).norm(dim=1) / y.norm(dim=1).clamp_min(1e-8)
         bad = (~torch.isfinite(error)) | (error > REL_L2)
@@ -61,6 +83,8 @@ def check_case(actual, reference):
             raise ValueError(f"{name} row={row} relative L2={float(error[row]):.6g}")
         peak = max(peak, float(error.max()))
     for written, consumed in LINKS:
+        if written not in fields:
+            continue
         for values in (actual, reference):
             require(torch.equal(values[written], values[consumed]), f"broken {written} -> {consumed}")
     for values in (actual, reference):
@@ -68,9 +92,11 @@ def check_case(actual, reference):
     return peak
 
 
-def verify(cases, device):
+def verify(cases, device, stage="l2_l3"):
     import torch
 
+    fields = STAGES[stage]
+    links = [(w, r) for w, r in LINKS if w in fields]
     base = None
     storage = None
     peak = 0.0
@@ -82,33 +108,35 @@ def verify(cases, device):
         if storage is None:
             storage = layout
         require(layout == storage, "tap address or shape changed during replay")
-        for written, consumed in LINKS:
+        for written, consumed in links:
             require(layout[written][0] != layout[consumed][0], f"aliased taps {written} and {consumed}")
         require(all(t.device.type == "cpu" for t in reference.values()), "CPU reference required")
         # Freeze this observation before the next iteration reuses the device addresses.
         actual = {k: v.detach().cpu().clone() for k, v in taps.items()}
-        peak = max(peak, check_case(actual, reference))
+        peak = max(peak, check_case(actual, reference, stage, name == "window_only"))
         if base is None:
             base = actual
         elif name == "changed_l2":
-            for key in ("hc2", "kv2", "topk2", "hc3"):
+            for key in ("hc2", "kv2", "topk2", "attn3", "hc3"):
+                if key not in fields:
+                    continue
                 require(not torch.equal(base[key], actual[key]), f"non-discriminating L2 edit at {key}")
             # A stale predecessor must fail even if other outputs are correct.
-            for _, read in LINKS:
+            for _, read in links:
                 try:
-                    check_case({**actual, read: base[read]}, reference)
+                    check_case({**actual, read: base[read]}, reference, stage)
                 except ValueError:
                     continue
                 raise ValueError(f"stale {read} went undetected")
-        else:
-            require(all(torch.equal(base[k], actual[k]) for k in SHAPES), "restore mismatch")
+        elif name == "restore":
+            require(all(torch.equal(base[k], actual[k]) for k in fields), "restore mismatch")
         total += 1
     return dict(
         cases=total,
         layers=[2, 3],
         max_relative_l2=peak,
         negative_control=True,
-        evidence="L2 to L3 state, selected C2 row, TopK, independent windows, Attention and MoE",
+        evidence={"stage": stage, "taps": fields, "cases": CASES},
         limitations="Development fixture only. No independent launch, EP or checkpoint verification.",
     )
 
@@ -118,8 +146,10 @@ if __name__ == "__main__":
     import torch_npu  # noqa: F401
 
     index, seed = map(int, sys.argv[1:3])
+    stage = sys.argv[3]
+    require(stage in STAGES, "unknown L2-L3 checkpoint")
     torch.npu.set_device(index)
     torch.set_num_threads(2)
-    driver = runpy.run_path("tests/target40/l2_l3.py", run_name="rsi_independent_test")
-    report = verify(driver["cases"](index, seed), torch.device(f"npu:{index}"))
+    driver = runpy.run_path(f"tests/target40/{stage}.py", run_name="rsi_independent_test")
+    report = verify(driver["cases"](index, seed), torch.device(f"npu:{index}"), stage)
     print("DEV_RESULT=" + json.dumps(report))

@@ -35,11 +35,13 @@ def validate(routes):
                 raise ValueError("each token needs 6 unique physical expert IDs in [0,384)")
 
 
-def replay(routes, waves):
+def replay(routes, waves, tile_m=16):
     """Count one W13+W2 read per visited (wave, expert). No inter-wave cache hits."""
     validate(routes)
     if type(waves) is not int or waves < 1:
         raise ValueError("positive wave count required")
+    if type(tile_m) is not int or tile_m < 1:
+        raise ValueError("positive tile size required")
     counts = Counter()
     remote = unique_remote = 0
     for src, tokens in enumerate(routes):
@@ -52,7 +54,14 @@ def replay(routes, waves):
                 counts[index // size, e] += 1
     visits = [0] * EP
     jobs = [0] * EP
-    for (_, e), m in counts.items():
+    # The ideal cross-wave policy coalesces rows of the same expert, never
+    # executes a partial M tile before all sources seal, and ignores arrival skew.
+    rows, early = Counter(), Counter()
+    last = max((wave for wave, _ in counts), default=0)
+    for (wave, e), m in counts.items():
+        rows[e] += m
+        if wave < last:
+            early[e] += m
         visits[e // LOCAL] += 1
         jobs[e // LOCAL] += m
     assert sum(jobs) == sum(map(len, routes)) * TOPK
@@ -61,6 +70,8 @@ def replay(routes, waves):
         waves=waves,
         tokens=sum(map(len, routes)),
         visits=n,
+        tiled_visits=sum((m + tile_m - 1) // tile_m for m in rows.values()),
+        ready_rows_before_last_wave=sum((m // tile_m) * tile_m for m in early.values()),
         mean_weight_MB_per_rank=n * WEIGHT_BYTES / EP / 1e6,
         max_weight_MB_per_rank=max(visits) * WEIGHT_BYTES / 1e6,
         max_jobs_per_rank=max(jobs),
@@ -108,15 +119,16 @@ def main():
     parser.add_argument("--samples", type=int, default=40, help="synthetic layer records")
     parser.add_argument("--seed", type=int, default=41)
     parser.add_argument("--waves", type=int, nargs="+", default=[1, 2, 4])
+    parser.add_argument("--tile-m", type=int, default=16, help="cross-wave expert M tile in rows")
     parser.add_argument("--detail", action="store_true", help="also print each layer's estimates")
     args = parser.parse_args()
     waves = sorted(set([1, *args.waves]))
-    if args.batch < 1 or args.samples < 1 or waves[0] < 1:
-        parser.error("batch, samples and waves must be positive")
+    if args.batch < 1 or args.samples < 1 or waves[0] < 1 or args.tile_m < 1:
+        parser.error("batch, samples, waves and tile-m must be positive")
     by_wave = {w: [] for w in waves}
     for step, layer, routes in records(args):
         for w in waves:
-            m = replay(routes, w)
+            m = replay(routes, w, args.tile_m)
             by_wave[w].append(m)
             if args.detail:
                 print(json.dumps(dict(step=step, layer=layer, **m)))
@@ -132,6 +144,12 @@ def main():
             dict(
                 waves=w,
                 visits_relative_to_whole=round(visits / base, 4) if base else None,
+                tiled_visits_relative_to_whole=(
+                    round(sum(r["tiled_visits"] for r in rows) / base, 4) if base else None
+                ),
+                ready_rows_before_last_wave_fraction=(
+                    round(sum(r["ready_rows_before_last_wave"] for r in rows) / jobs, 6) if jobs else None
+                ),
                 mean_jobs_per_expert_visit=round(jobs / visits, 3) if visits else None,
                 mean_weight_MB_per_rank_layer=round(
                     statistics.mean(r["mean_weight_MB_per_rank"] for r in rows), 3
@@ -147,6 +165,8 @@ def main():
                 source="route_trace" if args.input else "synthetic_uniform",
                 batch_per_rank=None if args.input else args.batch,
                 records=len(by_wave[1]),
+                tile_m=args.tile_m,
+                tile_model="coalesced by expert across waves, one visit per tile, tail after seal; no timing",
                 model="one W4 read per expert per wave, no scales, padding, caching or tiling reloads; not measured",
                 summary=summary,
             ),
