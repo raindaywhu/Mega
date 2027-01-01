@@ -51,21 +51,19 @@ __aicore__ inline void ring_event(unsigned slot) {
     }
 }
 
-// Two 16-row staging buffers let MTE2 (GM->UB) and MTE3 (UB->L1) overlap:
-// while stripe s is being written to L1, stripe s+1 is already being fetched.
-// Consecutive physical rows are still coalesced into one GM read (the SWA tile
-// is usually one or two long runs), and masked rows reuse a single UB zero row.
+// Gather row-major rows with coalesced GM reads, convert 64-row halves to NZ
+// layout in UB with UB->UB panel copies, then write each half to L1 in one
+// 2 KiB-burst transfer. This keeps MTE2 efficient while removing the scattered
+// 32-byte MTE3 writes that contended with AIC L1 reads.
 template<unsigned Depth>
 __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* window,
                                   __gm__ bfloat16_t* zero, __gm__ int32_t* slots,
                                   unsigned cmp_rows, unsigned win_rows, unsigned count) {
     auto* ids = BUF(__ubuf__, int32_t, 0);
-    constexpr unsigned Stripe = 16, Rows0 = 1024, Rows1 = Rows0 + Stripe*D*2;
-    constexpr unsigned Padding = Rows1 + Stripe*D*2;
-    static_assert(Padding + D*2 <= 128*1024);
-    auto* padding = BUF(__ubuf__, bfloat16_t, Padding);
-    asc_copy_gm2ub_align(padding, zero, D*2);
-    unsigned stripe = 0;
+    constexpr unsigned Half = N / 2;
+    constexpr unsigned Row0 = 1024, Row1 = Row0 + Half*D*2;
+    constexpr unsigned Nz = Row1 + Half*D*2;
+    static_assert(Nz + Half*D*2 <= 220*1024);
     for (unsigned i=0; i<count; ++i) {
         const unsigned buf = i % Depth;
         if (i>=Depth) ring_event<false,false>(buf);
@@ -73,37 +71,46 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
         const unsigned bound = i==1 ? win_rows : cmp_rows;
         asc_copy_gm2ub_align(ids, slots+i*N, N*sizeof(int32_t));
         FENCE(PIPE_MTE2, PIPE_S);
-        for (unsigned base=0; base<N; base+=Stripe,++stripe) {
-            const unsigned b = stripe & 1;
-            const event_t ready = static_cast<event_t>(b ? EVENT_ID1 : EVENT_ID0);
-            const event_t free = static_cast<event_t>(b ? EVENT_ID3 : EVENT_ID2);
-            auto* rows = BUF(__ubuf__, bfloat16_t, b ? Rows1 : Rows0);
-            if (stripe>=2) asc_sync_wait(PIPE_MTE3, PIPE_MTE2, free);
-            for (unsigned j=0; j<Stripe;) {
+        for (unsigned h=0; h<2; ++h) {
+            const event_t ready = static_cast<event_t>(h ? EVENT_ID1 : EVENT_ID0);
+            const event_t rowfree = static_cast<event_t>(h ? EVENT_ID3 : EVENT_ID2);
+            const unsigned rowbase = h ? Row1 : Row0;
+            const unsigned base = h*Half;
+            if (i>0) asc_sync_wait(PIPE_V, PIPE_MTE2, rowfree);
+            auto* rows = BUF(__ubuf__, bfloat16_t, rowbase);
+            for (unsigned j=0; j<Half;) {
                 const unsigned id = static_cast<unsigned>(ids[base+j]);
                 unsigned run = 1;
                 if (id<bound) {
-                    while (j+run<Stripe && id+run<bound &&
+                    while (j+run<Half && id+run<bound &&
                            static_cast<unsigned>(ids[base+j+run])==id+run) ++run;
                     asc_copy_gm2ub_align(rows+j*D, bank+static_cast<uint64_t>(id)*D, run*D*2);
+                    j += run;
+                } else {
+                    asc_copy_gm2ub_align(rows+j*D, zero, D*2);
+                    ++j;
                 }
-                j += run;
             }
-            asc_sync_notify(PIPE_MTE2, PIPE_MTE3, ready);
-            asc_sync_wait(PIPE_MTE2, PIPE_MTE3, ready);
-            // Row-major BF16 to NZ. Destination jumps N rows per 16 columns.
-            for (unsigned j=0; j<Stripe; ++j) {
-                auto* src = static_cast<unsigned>(ids[base+j])<bound ? rows+j*D : padding;
-                asc_copy_ub2l1(BUF(__cbuf__,void,L1KV+buf*KV_BYTES+(base+j)*32),
-                               src, D/16, 1, 0, N-1);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, ready);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, ready);
+            if (i>0 || h==1) asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            for (unsigned b=0; b<D/16; ++b) {
+                const unsigned nz = Nz + b*Half*32;
+                asc_copy_ub2ub(BUF(__ubuf__,void,nz),
+                               BUF(__ubuf__,void,rowbase+b*32), Half, 1, D/16-1, 0);
             }
-            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, free);
+            asc_sync_notify(PIPE_V, PIPE_MTE2, rowfree);
+            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            asc_copy_ub2l1(BUF(__cbuf__,void,L1KV+buf*KV_BYTES+h*Half*32),
+                           BUF(__ubuf__,void,Nz), D/16, Half, 0, N-Half);
+            asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
         }
         ring_event<true,false>(buf);
     }
-    // Drain the two outstanding free credits so event counters reset per team.
-    asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
-    asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
+    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID3);
+    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
 }
 
 template<unsigned Slot, unsigned Parity>

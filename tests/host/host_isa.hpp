@@ -149,7 +149,7 @@ inline void asc_copy_gm2l1_nd2nz(uint16_t* dst, uint16_t* src, unsigned stride, 
 }
 inline void asc_copy_l12l0a(uint16_t* a, uint16_t* src, unsigned row, unsigned k0, int m, int k, int stride,
                             int dst_stride) {
-    host::check(row == 0 && (m == 1 || m == 2) && k == 8 && stride == m && dst_stride == m);
+    host::check(row == 0 && m >= 1 && m <= 4 && k == 8 && stride == m && dst_stride == m);
     const unsigned rows = static_cast<unsigned>(m) * 16;
     for (unsigned i = 0; i < rows; ++i)
         for (int j = 0; j < 128; ++j)
@@ -185,10 +185,15 @@ inline void asc_copy_l0c2ub(float* target, float* src, unsigned cols, unsigned r
     for (unsigned r = 0; r < rows; ++r)
         std::memcpy(out + r * pitch, src + r * cols, cols * 4);
 }
-inline void asc_copy_ub2l1(void* dst, uint16_t* src, int count, int size, int gap, int step) {
+inline void asc_copy_ub2l1(void* dst, void* src, int count, int size, int gap, int step) {
     for (int i = 0; i < count; i++)
-        std::memcpy(static_cast<uint8_t*>(dst) + i * (size + step) * 32, src + i * (size + gap) * 16,
-                    size * 32);
+        std::memcpy(static_cast<uint8_t*>(dst) + i * (size + step) * 32,
+                    static_cast<uint16_t*>(src) + i * (size + gap) * 16, size * 32);
+}
+inline void asc_copy_ub2ub(void* dst, void* src, int count, int size, int src_gap, int dst_gap) {
+    for (int i = 0; i < count; i++)
+        std::memcpy(static_cast<uint8_t*>(dst) + i * (size + dst_gap) * 32,
+                    static_cast<uint8_t*>(src) + i * (size + src_gap) * 32, size * 32);
 }
 inline void asc_copy_gm2ub_align(float* d, float* s, unsigned bytes) { std::memcpy(d, s, bytes); }
 inline void asc_copy_ub2gm_align(float* d, float* s, unsigned bytes) { std::memcpy(d, s, bytes); }
