@@ -116,6 +116,24 @@ def main():
         ref_kv, _ = materialize_packed(cp, wp, slots)
         out = torch.empty((1, 256, 512), dtype=torch.uint16, device="npu")
         cp_n, wp_n, sl_n = cp.npu(), wp.npu(), slots.npu()
+        lib.quant_stage_probe_launch.restype = ctypes.c_int
+        lib.quant_stage_probe_launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint] * 5 + [ctypes.c_void_p]
+        ref_kv, _ = materialize_packed(cp, wp, slots)
+        for base in (0, 128):
+            sl = slots[0, base:base + 64]
+            ref = ref_kv[0, base:base + 64]
+            exp_nz = ref.view(64, 32, 16).permute(1, 0, 2).contiguous()
+            out_nz = torch.empty((32, 64, 16), dtype=torch.uint16, device="npu")
+            sl_stage_n = sl.contiguous().npu()
+            assert lib.quant_stage_probe_launch(
+                cp_n.data_ptr(), wp_n.data_ptr(), sl_stage_n.data_ptr(), out_nz.data_ptr(),
+                64, 16, 8, width, base, stream) == 0
+            torch.npu.synchronize()
+            got_nz = out_nz.cpu().view(torch.bfloat16)
+            print(f"stage probe width {width} base {base} bit_equal={torch.equal(got_nz, exp_nz)} "
+                  f"maxdiff={(got_nz.float()-exp_nz.float()).abs().max().item()}")
+            if not torch.equal(got_nz, exp_nz):
+                raise AssertionError(f"stage probe mismatch width {width} base {base}")
         rc = lib.quant_gather_launch(
             cp_n.data_ptr(), wp_n.data_ptr(), sl_n.data_ptr(), out.data_ptr(),
             1, 256, 16, 8, width, stream,
