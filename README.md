@@ -1,16 +1,19 @@
 # Mega
 
-面向 Ascend 950DT 和 DeepSeek V4.1-Flash 的**高吞吐 Decode Attention 静态 MPMD 实验**。
+**目标**　在昇腾 950DT 上，每个 rank 用一次常驻混合 Kernel 启动，执行 DeepSeek V4.1-Flash 的全部 40 层 Decode 主干。层内覆盖 Attention、MoE 及所需通信，层间在设备端交接状态。高吞吐场景按相同质量和时延限制下的有效输出 token/s/卡验收。
+
+**下一步**　先验证[全层控制流和设备端层循环](docs/WORK_PLAN.md)，再在同一入口中接入完整数学实现。目前尚无可执行 40 层的设备入口。
 
 **当前进度**　[Round 28](docs/round28.md) 的 H64 静态混合内核已支持直接读取滑窗 MXFP8 与压缩 MXFP4 页。两个 32 头半块共享一次 KV 搬入，AIC 和两个 AIV 分时复用各自的计算资源。B64、H64、TopK512 的 packed 内核 profiler 中位数为 66.18 µs，Event P50 为 88.76 µs。原生比较需要同卡重测。
 
-**本分支**　提供从两路逻辑索引、量化页表到 BF16 输出的配对测试，计入 Mega 的索引转换和输出转换。完整 Attention 层中的投影、缓存更新、Indexer、TopK 和 vLLM 接入仍待验证。详见[上板手册和整层原型计划](docs/R28_TO_LAYER.md)。
+**本分支**　提供从两路逻辑索引、量化页表到 BF16 输出的配对测试，计入 Mega 的索引转换和输出转换。该接口只验证 Attention 子模块，不能代表一层完整 Decoder 或 40 层主干。
 
 | 入口 | 用途 |
 | --- | --- |
-| [Round 28 量化对照](docs/R28_TO_LAYER.md) | 同卡三种子运行、指标边界和完整 Attention 层实验 |
+| [全层工作计划](docs/WORK_PLAN.md) | TPOT41 与 PyPTO 源码对照、40 层分工、资源复用、验证和交接 |
+| [Round 28 量化对照](docs/R28_TO_LAYER.md) | Attention 子模块的同卡三种子回归及指标边界 |
 | [量化入口](mega/packed_decode.py) 和 [配对测试](mega/compare_qsmla.py) | 比较原生 QSMLA、预解析 slots 的量化核心及包含映射和输出转换的 Mega |
-| [设计和源码对比](docs/design.md) | TPOT41、PyPTO 主仓、pypto-lib 与 vLLM-Ascend 的差异，吞吐假设和资源账本 |
+| [早期 Attention 设计和源码对比](docs/design.md) | TPOT41、PyPTO 主仓、pypto-lib 与 vLLM-Ascend 的差异，吞吐假设和资源账本 |
 | [950DT 验证说明](docs/validation.md) | 编译、正确性、吞吐、真实数据回放、结果反馈 |
 | [调度生成器](plans/generate.py) 和 [生成结果](csrc/plans.inc) | 检查依赖，固化五种程序顺序 |
 | [设备入口](csrc/paged.hpp) 和 [计算及启动](csrc/dual_bank.asc) | AIV1 搬运、AIC 计算、AIV0 归并，无跨组屏障 |

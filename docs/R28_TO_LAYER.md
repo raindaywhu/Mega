@@ -1,10 +1,8 @@
-# 从 Round 28 到完整 Attention 层
+# Round 28 · QSMLA 子模块回归与单层对照
 
-## 先形成整层参照，再决定融合顺序
+本页仅供局部验证。项目主线与下一轮任务见[40 层单次启动计划](WORK_PLAN.md)。下面的整层对照用于误差和耗时定位，不是全层设备入口的前置条件。
 
-下一轮主指标改为**一层 Decode Attention 从输入 hidden_states 到输出投影完成的耗时、质量和吞吐**。保留 QSMLA 配对实验作为定位工具。先用真实社区组件接通整层，单独替换中间的双路 Attention。只在测到边界开销和数据复用机会后，把相邻阶段并入静态 MPMD 程序。最终按相同质量和 TTFT、TPOT 限制下的有效输出 token/s/卡验收。
-
-本分支从 [main 的 fd218d1](https://github.com/raindaywhu/Mega/commit/fd218d1d03976dbe9bff2fe7b1487d1d916a327d) 派生。新增 packed 对照工具与 H64 调度检查，保留主线设备程序。下文的整层接入是下一步工作，当前对照工具仍以已生成的索引为起点。
+本分支从 [main 的 fd218d1](https://github.com/raindaywhu/Mega/commit/fd218d1d03976dbe9bff2fe7b1487d1d916a327d) 派生。新增 packed 对照工具与 H64 调度检查，保留主线设备程序。当前对照工具以已生成的索引为起点。
 
 ## 1. 已有证据
 
@@ -57,7 +55,7 @@ bash scripts/qsmla_series.sh 0 long2 graph 64 262144
 for b in 16 32 96 128; do bash scripts/qsmla_series.sh 0 full graph "$b" || break; done
 ```
 
-## 3. 下一轮整层原型
+## 3. 可选的单层参照实验
 
 参照 [vLLM-Ascend 51133d9 的 AscendDSAV41Impl.forward](https://github.com/vllm-project/vllm-ascend/blob/51133d998eea2dbfb16d14cadbcc75c7df652dd5/vllm_ascend/attention/dsa_v41.py#L976-L1026) 和 [qsmla 封装](https://github.com/vllm-project/vllm-ascend/blob/51133d998eea2dbfb16d14cadbcc75c7df652dd5/vllm_ascend/models/deepseek_v41/mixed_quant_attention.py#L246-L293)。先锁定真实 checkpoint、TP1、单个产生索引的 C2 层、B64、S1=1。模型入口使用真实 hidden_states、positions、cache 和元数据。准备两个独立的相同初始状态，或每轮恢复写入的 KV、压缩器环状态、共享索引、长度和输出。禁止在已经由 A 修改过的缓存上直接跑 B。
 
@@ -69,7 +67,7 @@ for b in 16 32 96 128; do bash scripts/qsmla_series.sh 0 full graph "$b" || brea
 
 先 eager 比较 Q、已写入缓存字节、逻辑 TopK 及有效数、两路 Attention 输出、最终 hidden_states。至少再推进一步，检查前一轮缓存写入是否正确。再测整图，完整保留生成 metadata 的依赖、图外等待、回退和输出转换。补一组索引生产层到复用层的连续回放，避免把重复索引工作错误计入每层。纯窗口、无选择、投机多行与 padding 形状先明确走原生，按真实命中层数加权。真实用户数据、激活和缓存不得入仓。
 
-### 如何选下一项实现
+### 局部异常的排查顺序
 
 1. 若映射、输出转换或两者导致的图碎片显著，先合并逻辑转物理和 BF16 写回。保留现有物理 slots 入口作对照。
 2. 若核心本身落后，先复核同样本的 FIXPIPE 发射、PV 两半块的四次列块交接、AIV0 归并与 ACK 等待。测一个改变交接粒度或活跃区间的变体，保留 FP32 状态。对照原生的实际数据布局，禁止直接降低量化精度换速度。
@@ -81,4 +79,4 @@ for b in 16 32 96 128; do bash scripts/qsmla_series.sh 0 full graph "$b" || brea
 
 [调度生成器](../plans/generate.py)对单组与双半块分别检查。H64 的 AIC 在同一 KV 上依序计算两半头组的 QK 和 PV，AIV0 分时做概率与归并，AIV1 在 Q 准备完成后逐块供数。只有第一半等待 FILLED，第二半 PV 完成后归还一次 RELEASED。新增任务必须有明确角色、实际前驱、最后使用者和释放位置。图中只验证逻辑任务链，四个 PV 子块、异步 DMA、L1 端口、HBM 和 L2 的竞争仍需事件追踪和板上分时对照。双缓冲预取不能当作另一套可用的计算核。
 
-下一轮记录建议为 docs/round29.md 或后续空闲编号。写明基线和候选 SHA、负责人、唯一变量、层类型、输入和环境摘要、正确性、三组种子的整段 P50/P95、时间线、失败与回退、保留或拒绝原因、下一条命令。已有工作计划和实验模板在 [早期对照分支](https://github.com/raindaywhu/Mega/blob/100b3443376ae8274d59d04c138b8ccefd233c62/docs/experiments/TEMPLATE.md)，其 H32 和外部解包的状态说明已过时。
+单层参照实验记录使用未占用编号。写明基线和候选 SHA、负责人、唯一变量、层类型、输入和环境摘要、正确性、三组种子的整段 P50/P95、时间线、失败与回退、保留或拒绝原因、下一条命令。已有工作计划和实验模板在 [早期对照分支](https://github.com/raindaywhu/Mega/blob/100b3443376ae8274d59d04c138b8ccefd233c62/docs/experiments/TEMPLATE.md)，其 H32 和外部解包的状态说明已过时。
