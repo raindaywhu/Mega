@@ -158,14 +158,10 @@ __simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ bf
     asc_duplicate_scalar(one, static_cast<int16_t>(1), m16);
     asc_duplicate_scalar(zero, static_cast<int16_t>(0), m16);
     vector_bool even = asc_eq(asc_and(idx, one, m16), zero, m16);
-    vector_int16_t base16 = asc_shiftright_scalar(idx, static_cast<int16_t>(5), m16);
-    vector_int16_t t4 = asc_add_scalar(base16, static_cast<int16_t>(4), m16);
+    vector_int16_t base16 = asc_shiftright_scalar(idx, static_cast<int16_t>(4), m16);
     vector_int16_t t8 = asc_add_scalar(base16, static_cast<int16_t>(8), m16);
-    vector_int16_t t12 = asc_add_scalar(base16, static_cast<int16_t>(12), m16);
     vector_uint32_t ix0 = asc_int162uint32(base16, m16, ASC_POSITION_EVEN);
-    vector_uint32_t ix4 = asc_int162uint32(t4, m16, ASC_POSITION_EVEN);
     vector_uint32_t ix8 = asc_int162uint32(t8, m16, ASC_POSITION_EVEN);
-    vector_uint32_t ix12 = asc_int162uint32(t12, m16, ASC_POSITION_EVEN);
     for (unsigned r = 0; r < 64; ++r) {
       __ubuf__ fp8_e4m3fn_t* pr = p + r * 544u;
       __ubuf__ bfloat16_t* dr = d + r * 512u;
@@ -181,78 +177,130 @@ __simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ bf
         vector_float q1 = asc_e4m32float(x, m8, ASC_DISPERSE_SECOND_QUARTER);
         vector_float q2 = asc_e4m32float(x, m8, ASC_DISPERSE_THIRD_QUARTER);
         vector_float q3 = asc_e4m32float(x, m8, ASC_DISPERSE_FOURTH_QUARTER);
-        vector_float a0, a1, b0, b1;
-        asc_intlv(a0, a1, q0, q2);
-        asc_intlv(b0, b1, q1, q3);
-        vector_float s0, s1;
-        if (c == 0) {
-            s0 = asc_gather(scal, ix0);
-            s1 = asc_gather(scal, ix4);
-        } else {
-            s0 = asc_gather(scal, ix8);
-            s1 = asc_gather(scal, ix12);
-        }
-        a0 = asc_mul(a0, s0, m32);
-        b0 = asc_mul(b0, s0, m32);
-        a1 = asc_mul(a1, s1, m32);
-        b1 = asc_mul(b1, s1, m32);
-        vector_bfloat16_t ya0 = asc_float2bfloat16_rn(a0, m32, ASC_POSITION_EVEN);
-        vector_bfloat16_t yb0 = asc_float2bfloat16_rn(b0, m32, ASC_POSITION_ODD);
-        vector_bfloat16_t ya1 = asc_float2bfloat16_rn(a1, m32, ASC_POSITION_EVEN);
-        vector_bfloat16_t yb1 = asc_float2bfloat16_rn(b1, m32, ASC_POSITION_ODD);
+        vector_float s = c == 0 ? asc_gather(scal, ix0) : asc_gather(scal, ix8);
+        q0 = asc_mul(q0, s, m32);
+        q1 = asc_mul(q1, s, m32);
+        q2 = asc_mul(q2, s, m32);
+        q3 = asc_mul(q3, s, m32);
+        vector_bfloat16_t ya0 = asc_float2bfloat16_rn(q0, m32, ASC_POSITION_EVEN);
+        vector_bfloat16_t yb0 = asc_float2bfloat16_rn(q1, m32, ASC_POSITION_ODD);
+        vector_bfloat16_t ya1 = asc_float2bfloat16_rn(q2, m32, ASC_POSITION_EVEN);
+        vector_bfloat16_t yb1 = asc_float2bfloat16_rn(q3, m32, ASC_POSITION_ODD);
         asc_storealign(dr + c * 256, asc_select(ya0, yb0, even), m16);
         asc_storealign(dr + c * 256 + 128, asc_select(ya1, yb1, even), m16);
       }
     }
 }
 __simd_vf__ inline void decode_fp4_rows_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ bfloat16_t* d) {
-    uint32_t n8 = 256, n16 = 128, n32 = 64;
+    uint32_t n8 = 256, n16 = 128;
     vector_bool m8 = asc_update_mask_b8(n8);
     vector_bool m16 = asc_update_mask_b16(n16);
-    vector_bool m32 = asc_update_mask_b32(n32);
-    vector_int16_t idx = asc_arange(static_cast<int16_t>(0));
-    vector_int16_t one, zero;
-    asc_duplicate_scalar(one, static_cast<int16_t>(1), m16);
-    asc_duplicate_scalar(zero, static_cast<int16_t>(0), m16);
-    vector_bool even = asc_eq(asc_and(idx, one, m16), zero, m16);
     for (unsigned r = 0; r < 64; ++r) {
       __ubuf__ fp4x2_e2m1_t* pr = p + r * 320u;
       __ubuf__ bfloat16_t* dr = d + r * 512u;
       auto* raw = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(pr) + 256u);
-    vector_fp4x2_e2m1_t x = asc_loadalign(pr);
-    vector_bfloat16_t q0 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FIRST_QUARTER);
-    vector_bfloat16_t q1 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_SECOND_QUARTER);
-    vector_bfloat16_t q2 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_THIRD_QUARTER);
-    vector_bfloat16_t q3 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FOURTH_QUARTER);
-    vector_bfloat16_t sv = asc_loadalign(raw);
-    vector_float seq, st0, s, st1;
-    asc_intlv(seq, st0, asc_bfloat162float(sv, m16, ASC_POSITION_EVEN),
-              asc_bfloat162float(sv, m16, ASC_POSITION_ODD));
-    asc_intlv(s, st1, seq, seq);
-    vector_float e0 = asc_mul(asc_bfloat162float(q0, m16, ASC_POSITION_EVEN), s, m32);
-    vector_float o0 = asc_mul(asc_bfloat162float(q0, m16, ASC_POSITION_ODD), s, m32);
-    vector_float e1 = asc_mul(asc_bfloat162float(q1, m16, ASC_POSITION_EVEN), s, m32);
-    vector_float o1 = asc_mul(asc_bfloat162float(q1, m16, ASC_POSITION_ODD), s, m32);
-    vector_float e2 = asc_mul(asc_bfloat162float(q2, m16, ASC_POSITION_EVEN), s, m32);
-    vector_float o2 = asc_mul(asc_bfloat162float(q2, m16, ASC_POSITION_ODD), s, m32);
-    vector_float e3 = asc_mul(asc_bfloat162float(q3, m16, ASC_POSITION_EVEN), s, m32);
-    vector_float o3 = asc_mul(asc_bfloat162float(q3, m16, ASC_POSITION_ODD), s, m32);
-    vector_float ea0, ea1, eb0, eb1, oa0, oa1, ob0, ob1;
-    asc_intlv(ea0, ea1, e0, e2);
-    asc_intlv(eb0, eb1, e1, e3);
-    asc_intlv(oa0, oa1, o0, o2);
-    asc_intlv(ob0, ob1, o1, o3);
-    vector_float xs[4], ys[4];
-    asc_intlv(xs[0], xs[1], ea0, eb0);
-    asc_intlv(xs[2], xs[3], ea1, eb1);
-    asc_intlv(ys[0], ys[1], oa0, ob0);
-    asc_intlv(ys[2], ys[3], oa1, ob1);
-    for (unsigned b = 0; b < 4; ++b) {
-        vector_bfloat16_t ya = asc_float2bfloat16_rn(xs[b], m32, ASC_POSITION_EVEN);
-        vector_bfloat16_t yb = asc_float2bfloat16_rn(ys[b], m32, ASC_POSITION_ODD);
-        asc_storealign(dr + b * 128, asc_select(ya, yb, even), m16);
+      vector_fp4x2_e2m1_t x = asc_loadalign(pr);
+      vector_bfloat16_t q0 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FIRST_QUARTER);
+      vector_bfloat16_t q1 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_SECOND_QUARTER);
+      vector_bfloat16_t q2 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_THIRD_QUARTER);
+      vector_bfloat16_t q3 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FOURTH_QUARTER);
+      vector_bfloat16_t sv = asc_loadalign(raw);
+      vector_bfloat16_t s2, st2, s4, st3;
+      asc_intlv(s2, st2, sv, sv);
+      asc_intlv(s4, st3, s2, s2);
+      vector_bfloat16_t y0 = asc_mul(q0, s4, m16);
+      vector_bfloat16_t y1 = asc_mul(q1, s4, m16);
+      vector_bfloat16_t y2 = asc_mul(q2, s4, m16);
+      vector_bfloat16_t y3 = asc_mul(q3, s4, m16);
+      vector_uint32_t u0 = __builtin_bit_cast(vector_uint32_t, y0);
+      vector_uint32_t u1 = __builtin_bit_cast(vector_uint32_t, y1);
+      vector_uint32_t u2 = __builtin_bit_cast(vector_uint32_t, y2);
+      vector_uint32_t u3 = __builtin_bit_cast(vector_uint32_t, y3);
+      vector_uint32_t a, b, c, e;
+      asc_intlv(a, b, u0, u2);
+      asc_intlv(c, e, u1, u3);
+      uint32_t n32 = 64;
+      vector_bool m32 = asc_update_mask_b32(n32);
+      asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(dr), a, m32);
+      asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(dr + 128), c, m32);
+      asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(dr + 256), b, m32);
+      asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(dr + 384), e, m32);
     }
+}
+
+// Q uses the same physical D permutation as decoded KV rows: 256-col half,
+// 128-col even/odd pair blocks. BF16 pairs are uint32 lanes.
+__simd_vf__ inline void permute_q_rows_vf(__ubuf__ uint32_t* src, __ubuf__ uint32_t* dst,
+                                          unsigned rows) {
+    uint32_t n32 = 64;
+    vector_bool m32 = asc_update_mask_b32(n32);
+    for (unsigned r = 0; r < rows; ++r) {
+      auto* s = src + r * 256u;
+      auto* d = dst + r * 256u;
+      vector_uint32_t v0 = asc_loadalign(s);
+      vector_uint32_t v1 = asc_loadalign(s + 64);
+      vector_uint32_t v2 = asc_loadalign(s + 128);
+      vector_uint32_t v3 = asc_loadalign(s + 192);
+      vector_uint32_t e0, o0, e1, o1;
+      asc_deintlv(e0, o0, v0, v1);
+      asc_deintlv(e1, o1, v2, v3);
+      asc_storealign(d, e0, m32);
+      asc_storealign(d + 64, o0, m32);
+      asc_storealign(d + 128, e1, m32);
+      asc_storealign(d + 192, o1, m32);
     }
+}
+
+// Invert the KV/Q permutation on FP32 state rows before writing out.
+__simd_vf__ inline void unpermute_state_vf(__ubuf__ float* state, unsigned rows) {
+    uint32_t n32 = 64;
+    vector_bool m32 = asc_update_mask_b32(n32);
+    for (unsigned r = 0; r < rows; ++r) {
+      __ubuf__ float* base = state + r * 512u;
+      for (unsigned hf = 0; hf < 2; ++hf) {
+        __ubuf__ float* p = base + hf * 256u;
+        vector_float a0 = asc_loadalign(p);
+        vector_float a1 = asc_loadalign(p + 64);
+        vector_float b0 = asc_loadalign(p + 128);
+        vector_float b1 = asc_loadalign(p + 192);
+        vector_float ae, ao, be, bo, E, Ehi, O, Ohi, N0, N1, N2, N3;
+        asc_deintlv(ae, ao, a0, a0);
+        asc_deintlv(be, bo, b0, b0);
+        asc_intlv(E, Ehi, ae, be);
+        asc_intlv(O, Ohi, ao, bo);
+        asc_intlv(N0, N1, E, O);
+        asc_deintlv(ae, ao, a1, a1);
+        asc_deintlv(be, bo, b1, b1);
+        asc_intlv(E, Ehi, ae, be);
+        asc_intlv(O, Ohi, ao, bo);
+        asc_intlv(N2, N3, E, O);
+        asc_storealign(p, N0, m32);
+        asc_storealign(p + 64, N1, m32);
+        asc_storealign(p + 128, N2, m32);
+        asc_storealign(p + 192, N3, m32);
+      }
+    }
+}
+
+__aicore__ inline void prepare_q_rows(__gm__ bfloat16_t* q, unsigned team, unsigned rows,
+                                      unsigned g, bool dual, unsigned m) {
+    constexpr unsigned QRow = 34816, QTemp = 165888;
+    auto* qsrc = reinterpret_cast<__gm__ uint8_t*>(q + static_cast<uint64_t>(team) * rows * D);
+    auto* qt = BUF(__ubuf__, uint8_t, QTemp);
+    asc_copy_gm2ub_align(qt, qsrc, rows * D * 2u);
+    FENCE(PIPE_MTE2, PIPE_V);
+    permute_q_rows_vf(BUF(__ubuf__, uint32_t, QTemp), BUF(__ubuf__, uint32_t, QRow), rows);
+    FENCE(PIPE_V, PIPE_MTE3);
+    const unsigned halves = dual ? 2 : 1;
+    const unsigned hrows = dual ? g : rows;
+    for (unsigned s = 0; s < halves; ++s) {
+        const unsigned srcbase = QRow + s * hrows * D * 2u;
+        const unsigned dstbase = s == 0 ? 0 : L1Q1;
+        for (unsigned b = 0; b < D / 16; ++b)
+            asc_copy_ub2l1(BUF(__cbuf__, void, dstbase + b * m * 32u),
+                           BUF(__ubuf__, void, srcbase + b * 32u), hrows, 1, D / 16 - 1, 0);
+    }
+    asc_sync_intra_arrive(PIPE_MTE3, 4);
 }
 
 // Packed MXFP cache staging: ids -> packed-row gather -> SIMD decode ->
@@ -531,16 +579,18 @@ struct VectorContext {
         auto* mask=BUF(__ubuf__,float,Layout<Rows>::Mask);
         auto* prob=BUF(__ubuf__,bfloat16_t,Layout<Rows>::Prob+Slot*Layout<Rows>::ProbSlot);
         auto* stats=BUF(__ubuf__,float,Layout<Rows>::Stats+Slot*P_STAT_BYTES);
-        // Keep the id staging area live through slot_mask.
-        asc_copy_gm2ub_align(idx,ids+static_cast<uint64_t>(p)*N,N*sizeof(int32_t));
-        FENCE(PIPE_MTE2,PIPE_V);
-        slot_mask(idx,mask,static_cast<int32_t>(p==1 ? win_rows : cmp_rows));
-        asc_sync_pipe(PIPE_V);
+        if (!(Dual && Slot == 1)) {
+            // Dual slot 1 shares slot 0's page mask.
+            asc_copy_gm2ub_align(idx,ids+static_cast<uint64_t>(p)*N,N*sizeof(int32_t));
+            FENCE(PIPE_MTE2,PIPE_V);
+            slot_mask(idx,mask,static_cast<int32_t>(p==1 ? win_rows : cmp_rows));
+            asc_sync_pipe(PIPE_V);
+        }
         asc_sync_intra_wait(PIPE_V,1+Slot);
         probabilities<G>(BUF(__ubuf__,float,Layout<Rows>::Score+Slot*P_SCORE_BYTES),mask,prob,stats,scale);
         FENCE(PIPE_V,PIPE_MTE3);
-        for (unsigned h=0; h<G; ++h) {
-            asc_copy_ub2l1(BUF(__cbuf__,void,L1P+Slot*PROB_BYTES+h*32),prob+h*N,8,1,0,M-1);
+        for (unsigned b=0; b<N/16; ++b) {
+            asc_copy_ub2l1(BUF(__cbuf__,void,L1P+Slot*PROB_BYTES+b*M*32),prob+b*16,G,1,N/16-1,0);
         }
         asc_sync_intra_arrive(PIPE_MTE3,3+Slot);
         if constexpr (Dual) {
@@ -647,11 +697,22 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
             const bool tail_live=out[static_cast<uint64_t>(team)*Rows*D]!=0.f;
 #endif
             const unsigned active=tail_live ? count : count-1;
+#ifndef MEGA_HOST_TEST
+            if constexpr (Packed) {
+                asc_sync_intra_wait(PIPE_MTE1, BANK+4);
+            } else {
+                load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,G,M);
+                if constexpr (Dual)
+                    load_nz(BUF(__cbuf__,bfloat16_t,L1Q1),q+team*Rows*D+G*D,G,M);
+                FENCE(PIPE_MTE2,PIPE_MTE1);
+            }
+#else
             load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,G,M);
             if constexpr (Dual) {
                 load_nz(BUF(__cbuf__,bfloat16_t,L1Q1),q+team*Rows*D+G*D,G,M);
             }
             FENCE(PIPE_MTE2,PIPE_MTE1);
+#endif
             const unsigned plan_count = Dual ? 2*count : active;
             const unsigned issue_count = Dual ? 2*active : active;
             for (unsigned i=0; i<plan_count; i+=2) {
@@ -690,6 +751,17 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
                         }
                     }
                 }
+#ifndef MEGA_HOST_TEST
+                if constexpr (Packed) {
+                    if constexpr (Dual) {
+                        for (unsigned s=0; s<2; ++s)
+                            unpermute_state_vf(BUF(__ubuf__,float,
+                                Layout<Rows>::State+s*Layout<Rows>::StateBytes),G);
+                    } else {
+                        unpermute_state_vf(BUF(__ubuf__,float,Layout<Rows>::State),Rows);
+                    }
+                }
+#endif
                 FENCE(PIPE_V,PIPE_MTE3);
                 if constexpr (Dual) {
                     for (unsigned s=0; s<2; ++s) {
@@ -716,6 +788,7 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
                     stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,active);
                 } else {
 #ifndef MEGA_HOST_TEST
+                    prepare_q_rows(q,team,Rows,G,Dual,M);
                     stage_pages_packed<Plan::depth>(
                         reinterpret_cast<__gm__ uint8_t*>(cmp),reinterpret_cast<__gm__ uint8_t*>(win),
                         reinterpret_cast<__gm__ uint8_t*>(zero),selected,cmp_rows,win_rows,active,
