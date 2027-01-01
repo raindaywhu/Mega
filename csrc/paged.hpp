@@ -122,14 +122,6 @@ __simd_vf__ inline void slot_mask(__ubuf__ int32_t* ids,__ubuf__ float* valid,in
 __aicore__ inline unsigned tail_bound(unsigned tile, unsigned cmp_rows, unsigned win_rows) {
     return tile == 1 ? win_rows : cmp_rows;
 }
-__aicore__ inline bool live_gm(__gm__ int32_t* selected, unsigned tile, unsigned bound) {
-    auto* row = selected + static_cast<uint64_t>(tile) * N;
-    for (unsigned j = 0; j < N; ++j) {
-        const int32_t id = row[j];
-        if (id >= 0 && static_cast<unsigned>(id) < bound) return true;
-    }
-    return false;
-}
 __simd_vf__ inline void live_vec(__ubuf__ int32_t* ids, __ubuf__ float* out, int32_t size) {
     vector_bool all = asc_create_mask_b32(PAT_ALL);
     vector_int32_t end = asc_duplicate_scalar(size, all);
@@ -142,7 +134,9 @@ __simd_vf__ inline void live_vec(__ubuf__ int32_t* ids, __ubuf__ float* out, int
         live = asc_select(live, zero, asc_lt(x, end, all));
         any = asc_max(any, live, all);
     }
-    asc_storealign(out, any, all);
+    // Elementwise max only combines j and j + VEC. Both AIVs read
+    // out[0], so reduce across all lanes as well before publishing it.
+    asc_storealign(out, asc_duplicate(asc_reduce_max(any, all), all), all);
 }
 
 template<unsigned Rows>
@@ -245,12 +239,8 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
         const unsigned tail=count-1;
         const unsigned bound=tail_bound(tail,cmp_rows,win_rows);
         if ASC_IS_AIC {
-#ifdef MEGA_HOST_TEST
-            const bool tail_live=live_gm(selected,tail,bound);
-#else
             asc_sync_intra_wait(PIPE_S,0);
             const bool tail_live=out[static_cast<uint64_t>(team)*Rows*D]!=0.f;
-#endif
             const unsigned active=tail_live ? count : count-1;
             load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,Rows,Rows < 16 ? 16 : Rows);
             FENCE(PIPE_MTE2,PIPE_MTE1);
@@ -262,9 +252,6 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
         if ASC_IS_AIV {
             if (asc_get_sub_block_id()==0) {
                 asc_copy_gm2ub_align(BUF(__ubuf__,float,V_SINK),sink+(team%groups)*Rows,Rows*4);
-#ifdef MEGA_HOST_TEST
-                const bool tail_live=live_gm(selected,tail,bound);
-#else
                 auto* idx=BUF(__ubuf__,int32_t,V_MASK+512);
                 auto* flag=BUF(__ubuf__,float,V_MASK);
                 asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
@@ -276,7 +263,8 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
                 FENCE(PIPE_S,PIPE_MTE3);
                 asc_copy_ub2gm_align(out+static_cast<uint64_t>(team)*Rows*D,flag,32);
                 asc_sync_intra_arrive(PIPE_MTE3,0);
-#endif
+                // normalize() reuses both idx and the 32-byte flag source.
+                FENCE(PIPE_MTE3,PIPE_MTE2);
                 const unsigned active=tail_live ? count : count-1;
                 VectorContext<Rows> v{selected,cmp_rows,win_rows,scale,active};
                 for (unsigned i=0; i<count; i+=2) {
@@ -289,9 +277,6 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
                 FENCE(PIPE_V,PIPE_MTE3);
                 asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,V_STATE),Rows*D*4);
             } else {
-#ifdef MEGA_HOST_TEST
-                const bool tail_live=live_gm(selected,tail,bound);
-#else
                 auto* idx=BUF(__ubuf__,int32_t,0);
                 auto* flag=BUF(__ubuf__,float,512);
                 asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
@@ -299,8 +284,9 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
                 live_vec(idx,flag,static_cast<int32_t>(bound));
                 FENCE(PIPE_V,PIPE_S);
                 const bool tail_live=flag[0]>0.f;
-#endif
                 const unsigned active=tail_live ? count : count-1;
+                // stage_pages will overwrite the vector input at UB offset 0.
+                FENCE(PIPE_V,PIPE_MTE2);
                 stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,active);
             }
         }

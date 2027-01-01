@@ -290,4 +290,27 @@ def test_work_counts():
     data = synthetic(4, 16, 512, 1024)
     work = describe_work(data["compressed"], data["swa"], data["slots"], 16, (8, 16))["work"]
     assert work["h8"]["selected_kv_request_bytes"] == 2 * work["h16"]["selected_kv_request_bytes"]
-    assert work["h8"]["qk_pv_mmad_calls"] == 384
+    # Six physical tiles per query, five issued after the empty tail skip.
+    assert work["h8"]["qk_pv_mmad_calls"] == 320
+    assert work["h16"]["qk_pv_mmad_calls"] == 160
+
+
+@pytest.mark.parametrize("tiles", [2, 4])
+def test_tail_every_lane(tiles):
+    from mega import PagedAttention
+    from mega.verify import describe_work, tail_case
+
+    data = tail_case(tiles)
+    expected = data.pop("expected")
+    report = describe_work(data["compressed"], data["swa"], data["slots"], 8, (8,))
+    assert report["skipped_tail_tiles"] == 2
+    assert report["work"]["h8"]["qk_pv_mmad_calls"] == 8 * (130 * tiles - 2)
+    op = PagedAttention(**data, host_test=True)
+    assert torch.equal(op.enqueue("pingpong"), expected)
+
+
+def test_matrix_exercises_both_tail_decisions():
+    from mega.verify import synthetic
+
+    slots = synthetic(2, 8, 513, 1024)["slots"]
+    assert (slots[:, -128:] >= 0).sum(1).tolist() == [1, 0]

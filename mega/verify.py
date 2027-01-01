@@ -44,9 +44,28 @@ def synthetic(tokens, heads, topk, seed):
     if tokens > 1:
         logical[-1].fill_(-1)
     if topk:
-        logical[0, -1] = -1
+        # Keep the one live tail entry at K=513. The second query is empty.
+        logical[0, 0 if topk > 1 and topk % (2 * TILE) == 1 else -1] = -1
     slots = resolve_slots(swa, st, lens, cmp, ct, visible, logical)
     return dict(q=q, compressed=cmp, swa=swa, slots=slots, sink=sink, scale=DEFAULT_SCALE)
+
+
+def tail_case(tiles):
+    """One valid row at every possible lane, followed by two empty controls."""
+    if tiles not in (2, 4):
+        raise ValueError("use 2 tiles for SWA or 4 for compressed")
+    t = TILE + 2
+    slots = torch.full((t, tiles * TILE), -1, dtype=torch.int32)
+    lanes = torch.arange(TILE)
+    slots[lanes, (tiles - 1) * TILE + lanes] = 0
+    slots[-1, -TILE:] = TILE  # one beyond the last valid row
+    q = torch.zeros(t, 8, DIM, dtype=torch.bfloat16)
+    w = torch.ones(1, TILE, 1, DIM, dtype=torch.bfloat16)
+    c = w * 2
+    # Zero logits and one zero-valued sink split the mass equally.
+    expected = torch.zeros_like(q, dtype=torch.float32)
+    expected[:TILE] = 0.5 if tiles == 2 else 1.0
+    return dict(q=q, compressed=c, swa=w, slots=slots, sink=torch.zeros(8), expected=expected)
 
 
 def compare(output, gold, atol, rtol):
@@ -105,15 +124,20 @@ def describe_work(c, w, slots, heads, groups):
     bound[TILE : 2 * TILE] = w.numel() // DIM
     valid = (slots >= 0) & (slots < bound)
     selected = int(valid.sum())
+    # The kernel can skip exactly one terminal tile per query. Internal
+    # all-masked tiles and other trailing tiles still issue QK and PV.
+    skipped = int((~valid[:, -TILE:].any(dim=1)).sum())
+    active_tiles = slots.numel() // TILE - skipped
     # GM request payload only. L2 reuse, instruction overhead, Q and indices excluded.
     return dict(
         visible_slots=valid.sum(1).tolist(),
+        skipped_tail_tiles=skipped,
         valid_fraction=selected / slots.numel(),
         work={
             f"h{n}": dict(
                 teams=slots.shape[0] * heads // n,
                 selected_kv_request_bytes=selected * DIM * 2 * (heads // n),
-                qk_pv_mmad_calls=8 * (slots.numel() // TILE) * (heads // n),
+                qk_pv_mmad_calls=8 * active_tiles * (heads // n),
             )
             for n in groups
         },
@@ -189,7 +213,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host-test", action="store_true", help="functional only, never emit latency")
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--suite", choices=["smoke", "matrix", "throughput"], default="smoke")
+    parser.add_argument("--suite", choices=["smoke", "matrix", "throughput", "tail"], default="smoke")
     parser.add_argument("--paged-only", action="store_true", help="omit pre-gathered controls")
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--output", type=Path, required=True)
@@ -213,6 +237,11 @@ def main():
             [(1, 8, 0), (4, 8, 512), (8, 8, 512), (16, 8, 512), (32, 8, 512), (8, 16, 1024), (4, 8, 2048),
              (4, 32, 512)]
         )
+    if args.suite == "tail":
+        if args.samples or args.fixture:
+            parser.error("tail is a correctness suite with fixed inputs")
+        args.paged_only = True
+        cases = [2, 4]
     if args.suite == "throughput":
         cases = [(t, h, 512) for h in (8, 16, 64) for t in (16, 32, 64, 128)]
         cases.extend([(64, 16, 2048), (64, 64, 2048)])
@@ -258,6 +287,9 @@ def main():
             write()
             if args.fixture:
                 data = torch.load(args.fixture, map_location="cpu", weights_only=True)
+            elif args.suite == "tail":
+                data = tail_case(shape)
+                result["tail_bank"] = "swa" if shape == 2 else "compressed"
             else:
                 data = synthetic(*shape, args.seed)
                 result["requested_topk"] = shape[2]

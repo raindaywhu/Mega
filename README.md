@@ -2,9 +2,9 @@
 
 面向 Ascend 950DT 和 DeepSeek V4.1-Flash 的**高吞吐 Decode Attention 静态 MPMD 实验**。
 
-第一版把已选压缩 KV 和滑窗 KV 的分页取数、QK、掩码、Softmax、PV、跨块在线合并和 attention sink 放进一次 `__mix__(1,2)` 启动。每组 AIC、AIV0、AIV1 执行不同程序。离线生成器固定发射顺序和缓冲复用，设备按请求读取实际物理行号。多请求并行时，重点比较同一份 KV 服务 8 头或 16 头的代价。
+第一版把已选压缩 KV 和滑窗 KV 的分页取数、QK、掩码、Softmax、PV、跨块在线合并和 attention sink 放进一次 `__mix__(1,2)` 启动。每组 AIC、AIV0、AIV1 执行不同程序。离线生成器固定发射顺序和缓冲复用，设备按请求读取实际物理行号。多请求并行时，重点比较同一份 KV 服务 8、16 或 32 头的代价。
 
-**状态**　已有 Ascend 设备源码、C ABI、Python 调用、主机功能检查和上板脚本。已在 Ascend950DT 上完成烟测、9 组矩阵回归与 14 组吞吐测量（见[第一轮上板反馈](docs/round1.md)）；`teams > 32` 通过 persistent team 循环分波执行。设备入口使用 BF16 KV。A5 MXFP4／MXFP8 支持离线解包回放。尚未实现设备端混合反量化、Indexer／TopK、投影、跨层执行和服务引擎注册。
+**状态**　已有 Ascend 设备源码、C ABI、Python 调用、主机功能检查和上板脚本。主线已完成[四轮 950DT 实测](docs/round4.md)，覆盖 10 组矩阵与 14 组吞吐测量。本分支修复了[部分有效尾块的误判](docs/validation.md#尾块专项回归)，该修复待重新上板。`teams > 32` 通过 persistent team 循环分波执行。设备入口使用 BF16 KV。A5 MXFP4／MXFP8 支持离线解包回放。尚未实现设备端混合反量化、Indexer／TopK、投影、跨层执行和服务引擎注册。
 
 | 入口 | 用途 |
 | --- | --- |
@@ -17,10 +17,11 @@
 
 ## 快速验证
 
-在已加载配套 CANN、torch 和 torch_npu 的隔离测试卡上运行。首条通过后再跑后两条。
+在已加载配套 CANN、torch 和 torch_npu 的隔离测试卡上运行。每一步通过后再继续。
 
 ```bash
 bash scripts/verify.sh npu --device 0 --paged-only
+bash scripts/verify.sh npu --device 0 --suite tail --replays 5
 bash scripts/verify.sh npu --device 0 --suite matrix --replays 5
 bash scripts/verify.sh npu --device 0 --suite throughput --paged-only --warmup 10 --samples 20 --burst 10
 ```
