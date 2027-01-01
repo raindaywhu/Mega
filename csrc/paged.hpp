@@ -148,8 +148,8 @@ __aicore__ inline float packed_bf2f(uint16_t b) {
     x.u = static_cast<uint32_t>(b) << 16;
     return x.f;
 }
-__simd_vf__ inline void decode_fp8_row_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ float* sp,
-                                          __ubuf__ bfloat16_t* d) {
+__simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ float* sp,
+                                           __ubuf__ bfloat16_t* d) {
     uint32_t n8 = 256, n32 = 64, n16 = 128;
     vector_bool m8 = asc_update_mask_b8(n8);
     vector_bool m32 = asc_update_mask_b32(n32);
@@ -159,8 +159,12 @@ __simd_vf__ inline void decode_fp8_row_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ flo
     asc_duplicate_scalar(one, static_cast<int16_t>(1), m16);
     asc_duplicate_scalar(zero, static_cast<int16_t>(0), m16);
     vector_bool even = asc_eq(asc_and(idx, one, m16), zero, m16);
-    for (unsigned c = 0; c < 2; ++c) {
-        vector_fp8_e4m3fn_t x = asc_loadalign(p + c * 256);
+    for (unsigned r = 0; r < 64; ++r) {
+      __ubuf__ fp8_e4m3fn_t* pr = p + r * 544u;
+      __ubuf__ float* sr = sp + r * 256u;
+      __ubuf__ bfloat16_t* dr = d + r * 512u;
+      for (unsigned c = 0; c < 2; ++c) {
+        vector_fp8_e4m3fn_t x = asc_loadalign(pr + c * 256);
         vector_float q0 = asc_e4m32float(x, m8, ASC_DISPERSE_FIRST_QUARTER);
         vector_float q1 = asc_e4m32float(x, m8, ASC_DISPERSE_SECOND_QUARTER);
         vector_float q2 = asc_e4m32float(x, m8, ASC_DISPERSE_THIRD_QUARTER);
@@ -168,8 +172,8 @@ __simd_vf__ inline void decode_fp8_row_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ flo
         vector_float a0, a1, b0, b1;
         asc_intlv(a0, a1, q0, q2);
         asc_intlv(b0, b1, q1, q3);
-        vector_float s0 = asc_loadalign(sp + c * 128);
-        vector_float s1 = asc_loadalign(sp + c * 128 + 64);
+        vector_float s0 = asc_loadalign(sr + c * 128);
+        vector_float s1 = asc_loadalign(sr + c * 128 + 64);
         a0 = asc_mul(a0, s0, m32);
         b0 = asc_mul(b0, s0, m32);
         a1 = asc_mul(a1, s1, m32);
@@ -178,12 +182,13 @@ __simd_vf__ inline void decode_fp8_row_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ flo
         vector_bfloat16_t yb0 = asc_float2bfloat16_rn(b0, m32, ASC_POSITION_ODD);
         vector_bfloat16_t ya1 = asc_float2bfloat16_rn(a1, m32, ASC_POSITION_EVEN);
         vector_bfloat16_t yb1 = asc_float2bfloat16_rn(b1, m32, ASC_POSITION_ODD);
-        asc_storealign(d + c * 256, asc_select(ya0, yb0, even), m16);
-        asc_storealign(d + c * 256 + 128, asc_select(ya1, yb1, even), m16);
+        asc_storealign(dr + c * 256, asc_select(ya0, yb0, even), m16);
+        asc_storealign(dr + c * 256 + 128, asc_select(ya1, yb1, even), m16);
+      }
     }
 }
-__simd_vf__ inline void decode_fp4_row_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ float* sp,
-                                          __ubuf__ bfloat16_t* d) {
+__simd_vf__ inline void decode_fp4_rows_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ float* sp,
+                                           __ubuf__ bfloat16_t* d) {
     uint32_t n8 = 256, n16 = 128, n32 = 64;
     vector_bool m8 = asc_update_mask_b8(n8);
     vector_bool m16 = asc_update_mask_b16(n16);
@@ -193,12 +198,16 @@ __simd_vf__ inline void decode_fp4_row_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ flo
     asc_duplicate_scalar(one, static_cast<int16_t>(1), m16);
     asc_duplicate_scalar(zero, static_cast<int16_t>(0), m16);
     vector_bool even = asc_eq(asc_and(idx, one, m16), zero, m16);
-    vector_fp4x2_e2m1_t x = asc_loadalign(p);
+    for (unsigned r = 0; r < 64; ++r) {
+      __ubuf__ fp4x2_e2m1_t* pr = p + r * 320u;
+      __ubuf__ float* sr = sp + r * 64u;
+      __ubuf__ bfloat16_t* dr = d + r * 512u;
+    vector_fp4x2_e2m1_t x = asc_loadalign(pr);
     vector_bfloat16_t q0 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FIRST_QUARTER);
     vector_bfloat16_t q1 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_SECOND_QUARTER);
     vector_bfloat16_t q2 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_THIRD_QUARTER);
     vector_bfloat16_t q3 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FOURTH_QUARTER);
-    vector_float s = asc_loadalign(sp);
+    vector_float s = asc_loadalign(sr);
     vector_float e0 = asc_mul(asc_bfloat162float(q0, m16, ASC_POSITION_EVEN), s, m32);
     vector_float o0 = asc_mul(asc_bfloat162float(q0, m16, ASC_POSITION_ODD), s, m32);
     vector_float e1 = asc_mul(asc_bfloat162float(q1, m16, ASC_POSITION_EVEN), s, m32);
@@ -220,7 +229,8 @@ __simd_vf__ inline void decode_fp4_row_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ flo
     for (unsigned b = 0; b < 4; ++b) {
         vector_bfloat16_t ya = asc_float2bfloat16_rn(xs[b], m32, ASC_POSITION_EVEN);
         vector_bfloat16_t yb = asc_float2bfloat16_rn(ys[b], m32, ASC_POSITION_ODD);
-        asc_storealign(d + b * 128, asc_select(ya, yb, even), m16);
+        asc_storealign(dr + b * 128, asc_select(ya, yb, even), m16);
+    }
     }
 }
 
@@ -314,15 +324,13 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
                 if (width == 544) {
                     expand_fp8_scales_vf(packed, scales);
                     asc_sync_pipe(PIPE_V);
-                    for (unsigned r = 0; r < Half; ++r)
-                        decode_fp8_row_vf(reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(packed + r * 544u),
-                                          scales + r * 256, rows + r * 512u);
+                    decode_fp8_rows_vf(reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(packed),
+                                       scales, rows);
                 } else {
                     expand_fp4_scales_vf(packed, scales);
                     asc_sync_pipe(PIPE_V);
-                    for (unsigned r = 0; r < Half; ++r)
-                        decode_fp4_row_vf(reinterpret_cast<__ubuf__ fp4x2_e2m1_t*>(packed + r * 320u),
-                                          scales + r * 64, rows + r * 512u);
+                    decode_fp4_rows_vf(reinterpret_cast<__ubuf__ fp4x2_e2m1_t*>(packed),
+                                       scales, rows);
                 }
                 asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID2);
                 for (unsigned b = 0; b < D / 16; ++b)
