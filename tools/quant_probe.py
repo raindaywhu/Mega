@@ -39,6 +39,42 @@ def main():
         print(f"width {width} bit_equal={torch.equal(got, ref)} maxdiff={diff}")
         if not torch.equal(got, ref):
             raise AssertionError(f"width {width} mismatch")
+    lib.quant_decode_fp4_vec_launch.restype = ctypes.c_int
+    lib.quant_decode_fp4_vec_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p]
+    payload = quantize_rows(values, 320)
+    ref = unpack_rows(payload)
+    src = payload.npu()
+    dst = torch.empty((rows, 512), dtype=torch.uint16, device="npu")
+    assert lib.quant_decode_fp4_vec_launch(src.data_ptr(), dst.data_ptr(), rows, stream) == 0
+    torch.npu.synchronize()
+    got = dst.cpu().view(torch.bfloat16)
+    print(f"vector width 320 bit_equal={torch.equal(got, ref)} maxdiff={(got.float()-ref.float()).abs().max().item()}")
+    if not torch.equal(got, ref):
+        bad = (got[0] != ref[0]).nonzero().flatten()
+        print("fp4 row0 bad", bad.numel(), bad[:24].tolist())
+        print("got", got[0, :16].float().tolist(), "ref", ref[0, :16].float().tolist())
+    lib.quant_fp4_map_launch.restype = ctypes.c_int
+    lib.quant_fp4_map_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    table = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    for shift in (0, 3):
+        codes = torch.tensor([(i >> shift) & 7 for i in range(512)])
+        codes = torch.where(torch.arange(512) % 2 == 1, codes | 8, codes)
+        packed = (codes[0::2] | (codes[1::2] << 4)).to(torch.uint8)
+        src = packed.npu()
+        dst = torch.empty((4, 128), dtype=torch.uint16, device="npu")
+        assert lib.quant_fp4_map_launch(src.data_ptr(), dst.data_ptr(), stream) == 0
+        torch.npu.synchronize()
+        got = dst.cpu().view(torch.bfloat16).float()
+        vals = table.index_select(0, codes & 7) * torch.where(codes >= 8, -1.0, 1.0)
+        idxs = []
+        for q in range(4):
+            row = []
+            for j in range(16):
+                v = got[q, j].item()
+                matches = (vals == v).nonzero().flatten().tolist()
+                row.append(matches[0] if matches else -1)
+            idxs.append(row)
+        print("shift", shift, "mapping first16", idxs)
     lib.quant_decode_vec_launch.restype = ctypes.c_int
     lib.quant_decode_vec_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p]
     payload = quantize_rows(values, 544)
