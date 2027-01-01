@@ -1,0 +1,18 @@
+{
+  "base": "HEAD",
+  "north_star": "DeepSeek V4.1-Flash / 950DT 高吞吐 Decode。每 rank 的目标主干一次设备 launch，L0..39 包含 Attention、MoE 和所需通信。同一物理 AIC/AIV 上的计算分时复用。精度按算子对齐社区。相同质量和 TTFT、TPOT 限制下提升稳态有效输出 token/s/卡。通过控制流后必须继续实现真实数学、完整生成步和服务验证。",
+  "gates": [
+    {"name":"host40","kind":"host","goal":"同一个实现通过主机 1C2V 线程模型，B64 和空工作，无错误状态、事件缺失或遗留。","files":["csrc/p0_body.inc"]},
+    {"name":"device40","kind":"npu","goal":"在已分配的一张 950DT 上运行同一份程序，检查不同角色的数据可见性和原地址重放。","files":["csrc/p0_body.inc"]},
+    {"name":"fresh40","kind":"npu","goal":"另一个随机种子独立复测。完成后转入真实浮点实现。","files":["csrc/p0_body.inc"]},
+    {"name":"norm40","kind":"develop","goal":"在生产源码中创建设备端 40 层循环、静态层描述和动态批次接口，先接入可复用的 BF16 加权 RMSNorm 设备函数。实现固定调试 ABI 与随层权重切换，不能返回主机发射下一层。"},
+    {"name":"state40","kind":"develop","goal":"在同一主干接入真实的状态混合、残差、投影输入与层间交接，覆盖 HC、L1/L14 Engram 的实际依赖及多波空间复用。核对独立数学参考和每层输入输出，增加漏层和读旧代次反例。"},
+    {"name":"attention40","kind":"develop","goal":"从 R28 提取设备函数接入主干。实现真实投影、RoPE、滑窗、KV 写入、压缩、索引、TopK、混合精度 Attention 和输出投影。先 L0..3，再 L19..24、L37..39。验证 L20 生产和后续重选、空路、原地址换数据，接口内不能再调用宿主启动器。"},
+    {"name":"moe40","kind":"develop","goal":"接入真实路由、共享专家、量化路由专家 GEMM、激活与合并。精度逐算子匹配部署，验证空专家、负载偏斜、尾波、同核独占和跨 block 交接。与独立计算比较路由索引、权重与输出。"},
+    {"name":"exchange40","kind":"develop","goal":"实现驻留主干内的跨 rank 分发、收集与代次同步。先单卡多逻辑 rank 回放收发、迟到与零收包反例，提供真正多卡入口。逻辑回放不得标为多卡通过。"},
+    {"name":"backbone40","kind":"develop","goal":"在一个常驻目标入口内组合全部 40 层真实数学与必要通信。逐层和多步检查 HC、KV、TopK、专家分配、输出与 logits。提供逐 rank launch 计数的独立 trace 采集与解析。不得用 P0、空专家或图回放次数替代真实主干。"},
+    {"name":"generation","kind":"develop","goal":"接入 embedding、LM Head、采样与提交。覆盖普通 Decode 和启用 DSpark 的草稿、校验、接受及回滚，独立记录整步与主干发射次数，多步对照位置和缓存。"},
+    {"name":"service","kind":"develop","goal":"实现真实 V4.1-Flash checkpoint 及 vLLM-Ascend 对照接入、长上下文和混长请求回放、冷热缓存及 ABBA 配对测量。提供能在服务端运行的采集接口与验收脚本。覆盖 B16/32/64/96/128，检查计数与回退；合成数据只能验证采集实现。"},
+    {"name":"throughput","kind":"search","requires_npu":true,"service":true,"direction":"higher","min_gain":0.0,"goal":"围绕实测最慢 rank 的关键路径持续优化。比较同卡同栈、同模型同流量和缓存策略下的稳态每卡有效提交 token/s。每个改动须重过真实主干、生成步、质量及 TTFT/TPOT 约束，成对测量并超过噪声。未设吞吐目标时持续搜索至预算用完。"}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "base": "88298fd3ea06cb114001cd537d4f05912bee4588",
+  "north_star": "DeepSeek V4.1-Flash / 950DT 高吞吐 Decode。每 rank 的目标主干一次设备 launch，L0..39 包含 Attention、MoE 和所需通信。相同 AIC/AIV 上的计算分时复用。精度按算子对齐社区。最终在质量、TTFT、TPOT 约束下提升有效输出 token/s/卡。",
+  "gates": [
+    {"name":"host40","kind":"host","goal":"同一个实现通过主机 1C2V 线程模型，B64 和空工作，无错误状态、事件缺失或遗留。","files":["csrc/p0_body.inc"]},
+    {"name":"device40","kind":"npu","goal":"在已分配的一张 950DT 上运行同一份程序，检查不同角色的数据可见性和原地址重放。","files":["csrc/p0_body.inc"]},
+    {"name":"fresh40","kind":"npu","goal":"在另一种子上重新构建、独立运行。结果仅为单 rank 代理，等待独立 launch trace 和后续跨 block 验收。","files":["csrc/p0_body.inc"]}
+  ]
+}

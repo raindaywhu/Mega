@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Offline stand-in, no external calls. Only used by test/run_tests.py."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+p = sys.stdin.read()
+if "离线研发规划者" in p:
+    o = dict(
+        mechanism="repair index source",
+        hypothesis="stale L24 selection",
+        kill="first L24 mismatch",
+        prediction="no mismatches",
+    )
+elif "独立策略复盘者" in p:
+    o = dict(
+        when="Repeated L24 mismatch",
+        action="use current index layer",
+        exception="reused layers",
+        evidence=[1],
+    )
+elif "SYNTHETIC_SEARCH" in p:
+    n = int(Path.cwd().parent.name.split("-")[1])
+    Path("trial.txt").write_text(str({1: 108, 2: 101, 3: 111, 4: 122}[n]))
+    o = {"status": "written"}
+else:
+    z = Path(__file__).with_name("control.inc").read_text()
+    if "HOST_WRONG" not in p or ("replan_test" in os.environ and "Repeated L24" not in p):
+        z = z.replace("j = meta[2*l+1]", "j = (l==24 ? 20 : meta[2*l+1])")
+    Path("csrc/p0_body.inc").write_text(z)
+    o = {"status": "written"}
+print(json.dumps({"result": json.dumps(o), "usage": {"output_tokens": 7}}))

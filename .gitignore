@@ -10,3 +10,6 @@ __pycache__/
 .venv/
 
 .codex/
+
+# Local Claude workspaces, diagnostics and candidate sources
+/rsi/run*/
