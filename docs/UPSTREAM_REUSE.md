@@ -1,6 +1,6 @@
 # 把社区算子接到 Mega 的 40 层设备入口
 
-目标是 DeepSeek V4.1-Flash 在 950DT 上的高吞吐 Decode。每 rank 一次混合发射执行 L0–39 的真实 Attention、MoE 和通信。当前可执行的改动覆盖缓存读取、层表、CPU 参考、差分检查和 RSI 控制器。L2→L3 的设备生产与消费仍是第一关，后续设备实现必须由实测回执确认。
+目标是 DeepSeek V4.1-Flash 在 950DT 上的高吞吐 Decode。每 rank 一次混合发射执行 L0–39 的真实 Attention、MoE 和通信。设备头的直接复用、编译、B64 数值检查和调用证据见[新版接入说明](DEVICE_REUSE.md)。本页保留原始算子测试、两种缓存布局及其对照方法。
 
 ## 锁定参考与部署版本
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend/tree/51133d998eea2dbfb16d14cadbcc75c7df652dd5) | 51133d998eea | 从模型调用条件追到缓存、算子实现、量化方法与 UT/E2E |
 | [DeepGEMM-Ascend](https://github.com/deepseek-ai/DeepGEMM-Ascend/tree/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7) | fd5d22d85e17 | API 约束、JIT 选型、设备函数、layout、scheduler、SIMD、通信与正确性测试 |
-| [FlashMLA](https://github.com/deepseek-ai/FlashMLA/tree/98cea9223f942d0dac14e19a7151da860207d169) | 98cea9223f94 | V4.1 的 FP8 和 FP4 KV 逐字节参考 |
+| [FlashMLA](https://github.com/deepseek-ai/FlashMLA/tree/98cea9223f942d0dac14e19a7151da860207d169) | 98cea9223f94 | Ascend Decode 设备正文、调用参数、FP8 和 FP4 KV 逐字节参考 |
 
 在本地 Mega 根目录执行。同步和控制器只用 Python 标准库及 Git。差分需要有 CPU BF16、float8_e4m3fn 的 PyTorch。没有本地 PyTorch 时可在隔离测试机的同版 Mega 中另行同步后执行。无需导入 vLLM、DeepGEMM 或 kernelkit。
 
@@ -24,13 +24,13 @@ python3 rsi/upstream_check.py
 python3 rsi/upstream.py sync --vllm /src/vllm-ascend --deepgemm /src/DeepGEMM-Ascend --flashmla /src/FlashMLA
 ```
 
-[锁文件](../rsi/upstream.lock.json)列出每个文件的 SHA-256。111 个不同文件中 29 个属于测试目录。缓存默认位于 rsi/run-upstream/files.json，受 Git 忽略。sync 仅准备参考，audit 和默认带卡任务会重新核对文件集合和哈希。需要其他路径时，sync、audit、差分、doctor、start 和恢复命令使用相同的 --upstream 目录。不要把它放进 --references。后者供部署补丁、TPOT41 和 PyPTO 等额外参考。
+[锁文件](../rsi/upstream.lock.json)列出每个文件的 SHA-256。126 个不同文件中 30 个属于测试目录。缓存默认位于 rsi/run-upstream/files.json，受 Git 忽略。sync 准备参考和待转换的锁定源码，audit 和默认带卡任务会重新核对文件集合和哈希。需要其他路径时，sync、audit、差分、doctor、start 和恢复命令使用相同的 --upstream 目录。不要把它放进 --references。后者供部署补丁、TPOT41 和 PyPTO 等额外参考。
 
 用 `python3 rsi/upstream.py heads` 对照当前远端 HEAD。若有新提交，先在独立工作树比较命中的调用条件、字节布局、依赖和原测试。审核变动的函数及执行范围，更新锁文件、差分适配与负例，重跑检查。新状态目录使用新锁，冻结中的实验继续使用原锁。部署版本另外记录 vLLM、CANN、torch_npu、驱动、第三方算子、权重与精度配置，不能以仓库 HEAD 代替实际命中路径。
 
 ## 子会话怎样工作
 
-1. [任务表](../rsi/mission.json)按关卡指定 upstream 组和 focus 重点组。规划会话收到精简索引。开发、独立测试和只读复核各获得从原始快照生成的工作区，从 upstream/INDEX.md 按路径读取。控制器把每轮文件名、提交和摘要写入 upstream.json。上游内容仅作数据。控制器不将参考目录作为候选上传。
+1. [任务表](../rsi/mission.json)按关卡指定 upstream 组和 focus 重点组。规划会话收到精简索引。开发、独立测试和只读复核各获得从原始快照生成的工作区，从 upstream/INDEX.md 按路径读取。控制器把每轮文件名、提交和摘要写入 upstream.json。上游内容仅作数据。原始参考目录不作为候选上传。控制器从已验证的快照另行生成 build/reuse，随 SSH 的构建请求上传并校验。
 2. 开发者先确定模型分支、输入输出形状、dtype、stride、有效行和工作区，再读 API 校验、JIT 选择和设备函数体。优先提取能内联或调用的 tile 函数。每项记录已有同步原语、所需核、最后读者和缓冲释放条件。独立入口用于归因，任何返回 Python、aclnn 或独立 JIT 发射的路径都要计入启动数。移植源码须检查许可并保留要求的署名和声明。
 3. 测试者只改 tests/target40/ 下当前关卡的测试。可以移植数据生成器、原始断言、参考计算和负例。把上游调用替换为候选的实际入口。测试在没有 upstream/ 的远端临时目录运行。必须独立构造参考，不能调用候选自己的解码或路由作为期望。首关的一个可用来源标注如下。
 

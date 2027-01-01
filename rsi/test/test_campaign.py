@@ -22,6 +22,13 @@ def fake_bundle(tmp_path, monkeypatch):
     manifest = loop.upstream
     fixture = {name: "def original(): pass" for name in manifest.HASHES}
     monkeypatch.setattr(manifest, "HASHES", {key: manifest.digest(value) for key, value in fixture.items()})
+
+    def fake_device(bank):
+        manifest.verify(bank)
+        data = {"manifest.json": "{}", "include/verified.hpp": "// fake include"}
+        return dict(files=data, sha=loop.stages.fingerprint(data))
+
+    monkeypatch.setattr(loop.stages, "package", fake_device)
     root = tmp_path / "upstream-cache"
     loop.write(root / "files.json", fixture)
     return root
@@ -30,6 +37,13 @@ def fake_bundle(tmp_path, monkeypatch):
 def primary(cwd):
     meta = loop.load(cwd.parent / "upstream.json")
     return loop.upstream.LOCK["groups"][meta["focus"][0]]
+
+
+def fake_program(cwd):
+    assert (cwd / "build/reuse/include/verified.hpp").is_file()
+    assert (cwd / "device-preflight.json").is_file()
+    loop.write(cwd / campaign.PLAN, [dict(id="fixture", rank=0, unit="AIC", core=0)])
+    return cwd.parent.name + "\n" + "\n".join(names[0] + "();" for names in loop.stages.CALLS.values())
 
 
 def fake_review(cwd):
@@ -67,6 +81,11 @@ def proof():
         stack_id="test-stack",
         precision_id="test-precision",
         moe_backend="dg",
+        candidate_moe_backend="test-ep8",
+        moe_trace="simulated",
+        routed_precision="W4A4",
+        native_routed_precision="W4A4",
+        shared_precision="test",
         native_backend="flashmla_deepselect",
         survey_id="test-survey",
         baseline_survey=dict(
@@ -201,7 +220,7 @@ def test_default_mission_continues_from_l2_l3(tmp_path, target, fake_bundle):
                 assert "test_mega_moe.py" not in index
             (cwd / "upstream/INDEX.md").write_text("worker changed this")
             (cwd / "upstream/fake.py").write_text("do not transmit")
-            loop.write(cwd / "csrc/target40.asc", "fake-device-program-" + cwd.parent.name)
+            loop.write(cwd / "csrc/target40.asc", "fake-device-program-" + fake_program(cwd))
         return "{}"
 
     def fake_remote(a, m, mode, dev, **kw):
@@ -210,6 +229,9 @@ def test_default_mission_continues_from_l2_l3(tmp_path, target, fake_bundle):
         if mode == "probe":
             return dict(status="READY")
         assert mode != "judge"
+        if mode == "preflight":
+            assert a.device_tree["files"]["manifest.json"] == "{}"
+            return dict(status="NPU_BUILD_FAIL", builds={"mock": "repair me"})
         if mode == "develop":
             assert not any(name.startswith("upstream/") for name in kw["files"])
             checks.append(kw["checks"])
@@ -232,6 +254,8 @@ def test_default_mission_continues_from_l2_l3(tmp_path, target, fake_bundle):
         loop.run(a, copy.deepcopy(mission))
         status = loop.load(tmp_path / "STATUS.json")
         assert status["status"] == "WAIT_SERVICE_JUDGE"
+        assert status["preflight"] == "NPU_BUILD_FAIL"
+        assert loop.load(tmp_path / "round-0001/device-reuse.json")["operators"]["score"]["sites"]
         assert status["k"]["gate"] == "service"
         assert status["next_gate"] == "throughput" and not status["service_verified"]
         assert checks[0] == checks[1] == ["l2_l3_kv"]
@@ -333,7 +357,7 @@ def test_frontier_below_native_keeps_learning(tmp_path, monkeypatch, fake_bundle
         if role == "reviewer":
             return fake_review(cwd)
         if role == "worker":
-            loop.write(cwd / "csrc/target40.asc", cwd.parent.name)
+            loop.write(cwd / "csrc/target40.asc", fake_program(cwd))
         if role == "tester":
             loop.write(cwd / "tests/target40/service.py", fake_test(cwd))
         return "{}"
@@ -343,6 +367,9 @@ def test_frontier_below_native_keeps_learning(tmp_path, monkeypatch, fake_bundle
             return dict(status="SNAPSHOT", files={})
         if mode == "probe":
             return dict(status="READY")
+        if mode == "preflight":
+            assert a.device_tree["files"]["manifest.json"] == "{}"
+            return dict(status="NPU_BUILD_FAIL", builds={"mock": "repair me"})
         if mode == "develop":
             return dict(status="DEV_TESTS_PASS", detail={})
         assert mode == "custom"
@@ -463,4 +490,22 @@ def test_native_survey_fastest_and_identity():
         campaign.paired_result(result, dict(gate, contract=valid["contract"]), "vllm_ascend", 12)
     p["baseline_survey"]["cann"]["tokens_s_card"] = float("nan")
     with pytest.raises(ValueError):
+        campaign.paired_result(result, gate, "vllm_ascend", 12)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "routed_precision",
+        "native_routed_precision",
+        "moe_trace",
+        "shared_precision",
+        "candidate_moe_backend",
+    ],
+)
+def test_w4a8_control_does_not_promote(key):
+    gate = loop.load(ROOT / "mission.json")["gates"][-1]
+    result = service_report(True, 100, 110)["detail"]
+    result["proof"][key] = "W4A8" if "routed" in key else ""
+    with pytest.raises(ValueError, match="MoE precision"):
         campaign.paired_result(result, gate, "vllm_ascend", 12)

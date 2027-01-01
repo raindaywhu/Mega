@@ -16,9 +16,11 @@ import subprocess as sp
 import sys
 import time
 import uuid
+import zlib
 from pathlib import Path, PurePosixPath
 
 import campaign
+import device as stages
 import upstream
 
 HERE = Path(__file__).resolve().parent
@@ -113,12 +115,18 @@ def process(argv, text, cwd, timeout):
 def remote(a, mission, mode, device, **kwargs):
     token = uuid.uuid4().hex
     req = dict(repo=a.repo, base=mission["base"], mode=mode, trial_id=token, device=device, **kwargs)
-    raw = base64.b64encode(json.dumps(req).encode()).decode()
+    if mode in ("develop", "custom", "preflight") and getattr(a, "device_tree", None):
+        req["device_tree"] = a.device_tree
+    raw = base64.b64encode(zlib.compress(json.dumps(req).encode())).decode()
     script = "set -e\n"
     if a.env:
         script += "source " + shlex.quote(a.env) + " >/dev/null\n"
     script += "python3 - <<'MEGA_REMOTE_PY'\n" + (HERE / "remote.py").read_text(encoding="utf-8")
-    script += "\nimport base64\nentry(json.loads(base64.b64decode('" + raw + "')))\nMEGA_REMOTE_PY\n"
+    script += (
+        "\nimport base64,zlib\nentry(json.loads(zlib.decompress(base64.b64decode('"
+        + raw
+        + "'))))\nMEGA_REMOTE_PY\n"
+    )
     command = (
         ["bash", "-s"]
         if a.local
@@ -153,6 +161,8 @@ def remote(a, mission, mode, device, **kwargs):
     r = json.loads(receipt[0].split("=", 1)[1])
     if r["trial_id"] != token or r.get("sha") != req.get("sha"):
         raise RuntimeError("wrong SSH receipt")
+    if "device_tree" in req and r.get("device_sha") != req["device_tree"]["sha"]:
+        raise RuntimeError("wrong remote device tree receipt")
     return r
 
 
@@ -306,7 +316,7 @@ def review(a, gate, folder, base, cand, verdict):
     )
     if "upstream/INDEX.md" in base:
         prompt += """
-读 upstream/INDEX.md，逐项核对本关原始实现与测试。检查输入、输出布局、精度和可检错性，拒绝只写引用或重放参考。
+读 upstream/INDEX.md，逐项核对本关原始实现与测试。检查输入、输出布局、精度和可检错性，拒绝只写引用或重放参考。检查任务所列直接复用的调用点确实由生产入口可达并消费输出。诊断调用、死代码和注释都不能过关。逐项复核改写依据与反例。
 接受时 JSON 增加 source 和 adaptation 两个字符串。source 取索引中的算子文件完整相对路径，去掉 upstream/ 前缀。
 adaptation 说明源符号、候选调用、移植断言与负例，核对许可证。"""
     obj = parse(ask(a, "reviewer", prompt, w))
@@ -336,7 +346,7 @@ def evaluate(a, m, gate, files, seed, parent):
             sha=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
             checks=campaign.regression_names(m, gate),
             fresh_seed=(seed + 1 + secrets.randbelow(2**30 - 1)) % (2**30),
-            timeout=390 + 150 * len(campaign.regression_names(m, gate)),
+            timeout=610 + 150 * len(campaign.regression_names(m, gate)),
             layer_checks={g["name"]: g["layers"] for g in m["gates"] if "layers" in g},
             cross_layer=(HERE / "l2_l3.py").read_text(encoding="utf-8"),
             numerics=(HERE / "numerics.py").read_text(encoding="utf-8"),
@@ -473,6 +483,7 @@ def run(a, m):
     references = campaign.references(getattr(a, "references", None))
     needs_sources = any(g.get("upstream") for g in m["gates"]) and a.device >= 0
     bank = upstream.read_bundle(a.upstream) if needs_sources else {}
+    a.device_tree = stages.package(bank) if bank and m.get("device_reuse") else None
     sig = digest(
         enc(
             [m, a.repo, a.ssh, a.local, a.env, digest(enc(references))]
@@ -481,6 +492,7 @@ def run(a, m):
                 for n in (
                     "loop.py",
                     "upstream.py",
+                    "device.py",
                     "upstream.lock.json",
                     "campaign.py",
                     "mpmd.py",
@@ -546,6 +558,8 @@ def run(a, m):
                     "pending",
                     "next_gate",
                     "service_verified",
+                    "preflight",
+                    "device_sha",
                 )
             },
         )
@@ -576,6 +590,10 @@ def run(a, m):
     if snap["status"] != "SNAPSHOT":
         raise RuntimeError(str(snap))
     shared = {**snap["files"], **references}
+    if a.device_tree:
+        shared.update(stages.workspace(a.device_tree))
+        write(st / "device-manifest.json", json.loads(a.device_tree["files"]["manifest.json"]))
+        s["device_sha"] = a.device_tree["sha"]
     devready = False
 
     def allowed():
@@ -606,6 +624,30 @@ def run(a, m):
                 save("ENV_BLOCKED")
                 return
             s["device"] = a.device
+            if a.device_tree:
+                path = st / "preflight.json"
+                if not s.get("preflight") or not path.is_file():
+                    s["pending"] = {"gate": "preflight", "sha": s["device_sha"], "round": s["round"]}
+                    save("BUILDING_DEVICE_STAGES")
+                    report = remote(a, m, "preflight", a.device, timeout=1950)
+                    write(path, report)
+                    s["pending"] = None
+                    if report["status"] in BLOCK:
+                        s["unsafe"] = report["status"] in ("NPU_TIMEOUT", "NPU_RUNTIME_ERROR")
+                        s["feedback"] = enc(report)[-750:]
+                        save(report["status"])
+                        return
+                    s["preflight"] = report["status"]
+                    save("DEVICE_STAGES_CHECKED")
+                else:
+                    report = load(path)
+                # Compilation or numerical failures are input to the repair loop.
+                preflight = enc(report)
+                shared["device-preflight.json"] = preflight
+                base["device-preflight.json"] = preflight
+                if not allowed():
+                    save("PAUSED_AFTER_PREFLIGHT")
+                    return
             devready = True
         s["round"] += 1
         n = s["round"]
@@ -636,6 +678,12 @@ def run(a, m):
             }
         else:
             ctx = context(m, s, gate, s["history"])
+            if a.device_tree:
+                ctx += (
+                    "\n先读 device-preflight.json。首轮状态 "
+                    + s["preflight"]
+                    + "。先修本关合编错误，再做数值。"
+                )
             save("PLANNING")
             index = base.get("upstream/INDEX.md", "")
             proposal = plan(
@@ -675,7 +723,7 @@ def run(a, m):
             if gate.get("files") == [BODY]:
                 message += '仅在不能编辑时可以返回 {"code":"完整函数体"}。'
             if index:
-                message += "先读 upstream/INDEX.md、对应调用点、设备函数与上游用例。按部署条件移植设备逻辑，写明来源和差异。严禁以额外 host launch 代替单核内复用。"
+                message += "先读 upstream/INDEX.md、对应调用点、设备函数与上游用例。直接调用 build/reuse 的版本化设备函数，按部署条件调整参数、布局和同步。写明来源和差异。严禁以额外 host launch 代替单核内复用。"
             instructions = message + ctx + "\nexperiment=" + enc(proposal) + "\n" + task_text(gate)
             save("IMPLEMENTING")
             answer = ask(a, "worker", instructions, work)
@@ -720,6 +768,14 @@ def run(a, m):
                     folder / "reused-tests.json",
                     upstream.test_receipt(base, cand.get(campaign.test_path(gate), ""), gate),
                 )
+            except ValueError as exc:
+                invalid = str(exc)
+        if not invalid and a.device_tree and campaign.project(gate):
+            try:
+                if campaign.PLAN not in cand and campaign.PLAN not in base:
+                    raise ValueError("missing " + campaign.PLAN)
+                receipt = stages.audit_calls({**base, **cand}, gate)
+                write(folder / "device-reuse.json", dict(device_sha=s["device_sha"], operators=receipt))
             except ValueError as exc:
                 invalid = str(exc)
         if invalid and key not in s["seen"]:
@@ -865,7 +921,7 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run-l23-v3")
+    parser.add_argument("--state", type=Path, default=HERE / "run-reuse-v4")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
     parser.add_argument(
         "--upstream", type=Path, default=upstream.DEFAULT, help="verified upstream.py sync cache"
@@ -948,6 +1004,8 @@ def main():
         print("Upstream:", upstream.PINS if a.upstream else "not loaded")
         print("Reference files:", len(campaign.references(a.references)))
         print("Claude CLI:", shutil.which(a.claude) or "NOT FOUND")
+        if a.upstream and m.get("device_reuse"):
+            print("Device tree SHA:", stages.package(upstream.read_bundle(a.upstream))["sha"])
         result = remote(a, m, "probe", a.device)
         print(enc(result))
         sys.exit(0 if result["status"] == "READY" and shutil.which(a.claude) else 2)

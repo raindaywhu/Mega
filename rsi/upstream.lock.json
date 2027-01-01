@@ -34,7 +34,8 @@
       "vllm/csrc/attention/kv_compress_epilog_v2/op_kernel/kv_compress_epilog_v2_kernel.h": "5d025eb5e991af681c5033d79339e9eb96ba56716205477178d55b52f4ae1767",
       "vllm/csrc/attention/kv_compress_epilog_v2/op_host/kv_compress_epilog_v2_tiling_arch35.cpp": "2ad2659fdcd0991940d5acc6e944b129a63b128539a54a7351dd3cb707918ef5",
       "vllm/tests/e2e/pull_request/ops/singlecard_ops/triton/test_dsv41_flashmla_decode_metadata.py": "1158c7b65ec33eebe7fc040319c676c758b5fe5bef513985453f7b56f857077e",
-      "vllm/tests/e2e/pull_request/ops/singlecard_ops/test_compressor_metadata.py": "a7baefeaa293b9f62471b18a7e857a14456ee727e70d3fbdbe46125ceb02b2be"
+      "vllm/tests/e2e/pull_request/ops/singlecard_ops/test_compressor_metadata.py": "a7baefeaa293b9f62471b18a7e857a14456ee727e70d3fbdbe46125ceb02b2be",
+      "vllm/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
     },
     "index": {
       "vllm/vllm_ascend/models/deepseek_v41/indexer.py": "8d5b3f05d04c6fe8a33c66f46222b1bac1b02c7d1c1c26f0f4d835c0b13f7a16",
@@ -88,7 +89,21 @@
       "deepgemm/deep_gemm/include/deep_gemm/common.hpp": "efc62f950f8377ac08b204041dd45d30ce16263b4f771013adcc23a0a09a1b98",
       "deepgemm/deep_gemm/include/deep_gemm/ascend/tile_ptr.hpp": "c161d41dc84356c24f9aad2da77f826d2833245255025389ebf59d2d7a039a4f",
       "deepgemm/deep_gemm/include/deep_gemm/ascend/copy.hpp": "bc5f91930c0a6a01d1382c63e7aba0592381a7c310155a39545f5225b63a4eb1",
-      "deepgemm/deep_gemm/include/deep_gemm/ascend/sync.hpp": "4076d98cd1f406950c3185cf6a6ce24647b449aa1ed687b0747458e533604c86"
+      "deepgemm/deep_gemm/include/deep_gemm/ascend/sync.hpp": "4076d98cd1f406950c3185cf6a6ce24647b449aa1ed687b0747458e533604c86",
+      "flashmla/csrc/ascend_kernels/prefill/sparse/kernel.h": "0dc22c8a18620b0d40ec113ff492c163039fe146d294262b54a992e33e1c60a9",
+      "flashmla/csrc/ascend_kernels/prefill/sparse/kernel_body.h": "9c3ca5d3b55cdfc3cf84a92148dbafafda820e51678cd113442704bf399d9057",
+      "flashmla/csrc/ascend_kernels/prefill/sparse/config.h": "3bf9a449a665021838f278831b226c1311005ece6e6ca56e91479d4aa33361a3",
+      "flashmla/csrc/ascend_kernels/prefill/sparse/fast_div_mod.h": "555a14be4d1c828c10d5253eb5e1deec82f3247e28538d484542e92df1bc970b",
+      "flashmla/csrc/params.h": "d5b62fdad8f1b0b6f6304c008bcc58b091fe0ee6851814a7231b56f7a7c387a3",
+      "flashmla/csrc/cuda_kernels/kv_cache_format.h": "c0261db900fc6e88dac66e5e63c3cbf357c7d02d9e7aaf1bffac9b027e5f03cd",
+      "flashmla/csrc/3rdparty/kerutils/include/kerutils/kerutils_for_ascend_npu.h": "ef071ba92e718fcbfe6cdb419ae2cbb77326ae180cb39686858d7cabaf265032",
+      "flashmla/csrc/3rdparty/kerutils/include/kerutils/common/common.h": "753753034948fe61581f2c9dcb913eda1e6e5affcc0109bf5d2fb8c14ef5f40e",
+      "flashmla/csrc/3rdparty/kerutils/include/kerutils/device/ascend/common.h": "80b60204a4b37347acfa8f2d786f04762da5dfb1b646c499466e913c03971281",
+      "deepgemm/LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "flashmla/LICENSE": "6c73a30c14a2938abaa6afe98ebb19e6d81dac5bd4ace0cb05c61c20afa37b85",
+      "flashmla/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp": "2f02fbb963537cdc46ad090a1f65780b3d817fba05a00d25420685c2dbe9bf71",
+      "flashmla/tests/test-sparse-decode.py": "ebcb2dfad0d6e1450f2e74d264cf31293c9541049a9366695e2e5d2ab980b452",
+      "flashmla/csrc/ascend_kernels/prefill/sparse/instantiations/v41fp4_h64_decode_sink_nonorm.asc": "0b309969ef10fee32b427643dab55c92b19b227d33fa69ae8395bc0bf4e1e3a0"
     },
     "hc": {
       "vllm/vllm_ascend/models/deepseek_v41/mega_mhc.py": "fd9482652df20e89d6032846abcfdb0eea75ba62482703fc2b28f0920cadd54c",
@@ -109,7 +124,11 @@
       "deepgemm/deep_gemm/include/deep_gemm/ascend/tile_ptr.hpp": "c161d41dc84356c24f9aad2da77f826d2833245255025389ebf59d2d7a039a4f",
       "deepgemm/deep_gemm/include/deep_gemm/ascend/copy.hpp": "bc5f91930c0a6a01d1382c63e7aba0592381a7c310155a39545f5225b63a4eb1",
       "deepgemm/deep_gemm/include/deep_gemm/ascend/sync.hpp": "4076d98cd1f406950c3185cf6a6ce24647b449aa1ed687b0747458e533604c86",
-      "deepgemm/deep_gemm/include/deep_gemm/simd/mega_mhc.hpp": "1db47ab3054f09c64063051d4f47beea0b73c544b89f12c5c9c74ee36f84200f"
+      "deepgemm/deep_gemm/include/deep_gemm/simd/mega_mhc.hpp": "1db47ab3054f09c64063051d4f47beea0b73c544b89f12c5c9c74ee36f84200f",
+      "deepgemm/deep_gemm/include/deep_gemm/mega_gate.hpp": "b60190af25504401ebb072b049071e025795177e3475d716f72dcf1ac16133d7",
+      "deepgemm/deep_gemm/include/deep_gemm/layout/mega_gate.hpp": "56f87ef89b5f91ed5dca8eaced8591235d20d62c84e1b8310d676cb6bc77f04c",
+      "deepgemm/deep_gemm/include/deep_gemm/scheduler/mega_gate.hpp": "81ace49f27ea8a80201b90a2b39939ab566d5c74fe4df0b49f688bcec5044bbf",
+      "deepgemm/deep_gemm/include/deep_gemm/simd/mega_gate.hpp": "3875e7bc11f47e07ee8e4fa21f6a566a84201920bc61c84ce302eec37cd03064"
     },
     "engram": {
       "vllm/vllm_ascend/models/deepseek_v41/engram/layer.py": "f28b89818956e473b6eeb5149924600073d01e4aed3e6a3152626359c70122db",

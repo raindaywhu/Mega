@@ -8,6 +8,10 @@ case "${1:-npu}" in
         -Itests/host tests/host/runner.cpp -o build/host.tmp.so
     mv build/host.tmp.so build/host.so
     ;;
+  target40)
+    shift
+    python3 rsi/device.py --build "$@"
+    ;;
   npu)
     root="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-}}"
     if [[ -z "$root" || ! -x "$root/bin/bisheng" ]]; then
@@ -24,5 +28,5 @@ case "${1:-npu}" in
         "${includes[@]}" csrc/dual_bank.asc -L"$root/lib64" -lascendcl -o build/mega.tmp.so
     mv build/mega.tmp.so build/mega.so
     ;;
-  *) echo "usage: bash scripts/build.sh [npu|host]" >&2; exit 2 ;;
+  *) echo "usage: bash scripts/build.sh [npu|host|target40]" >&2; exit 2 ;;
 esac

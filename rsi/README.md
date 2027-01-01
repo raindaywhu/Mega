@@ -2,11 +2,11 @@
 
 目标见[全层工作计划](../docs/WORK_PLAN.md)。在 950DT 上，每个 rank 的一次目标前向只启动一个常驻混合 Kernel，在设备端执行 DeepSeek V4.1-Flash 的 L0–L39，含 Attention、MoE 及所需通信。固定质量、TTFT 和 TPOT 约束，提升**稳态有效提交的输出 token/s/卡**。主干、普通完整生成步、含 DSpark 的生成步分别给出启动记录。不同物理资源可并行，同一 AIC 或 AIV 上的计算必须分时复用。
 
-本目录提供控制器、远端执行器、固定测试、后续任务和验收接口。任务表描述要开发的内容。仓库现有 R28 仅覆盖 Attention 子模块。运行控制器会生成候选源码，不代表已经完成全模型或上板验证。
+本目录提供控制器、远端执行器、固定测试、后续任务和验收接口。任务表描述要开发的内容。现有 R28 覆盖 Attention 子模块，新单入口提供 B64 FlashMLA→Wo 诊断。运行控制器会生成候选源码，不代表已经完成全模型或上板验证。
 
 ## 从旧任务切换
 
-本版新起点是 L2→L3，默认目录为 `rsi/run-l23-v3/`。保留旧版 `rsi/run-l23-v2/`、`rsi/run-l23/` 和 `rsi/run/` 的候选和回执，不要复制旧 state.json 或沿用旧任务。若旧控制器仍在运行，先通过旧工作树或显式 `python3 rsi/loop.py stop --state rsi/run-l23` 请求停止，状态目录按实际旧任务选择，等待已发起的作业退出再使用同一张卡。新任务中断后一直使用新目录与固定提交续跑。独立工作树可避免正在运行的控制器读到更新中的脚本。
+本版新起点是 L2→L3，默认目录为 `rsi/run-reuse-v4/`。保留旧版 `rsi/run-l23-v3/`、`rsi/run-l23-v2/`、`rsi/run-l23/` 和 `rsi/run/` 的候选和回执，不要复制旧 state.json 或沿用旧任务。若旧控制器仍在运行，先通过旧工作树或显式 `python3 rsi/loop.py stop --state rsi/run-l23` 请求停止，状态目录按实际旧任务选择，等待已发起的作业退出再使用同一张卡。新任务中断后一直使用新目录与固定提交续跑。独立工作树可避免正在运行的控制器读到更新中的脚本。
 
 ## 给本地 Agent 的入口
 
@@ -24,11 +24,17 @@ python3 rsi/loop.py start --ssh lab950 --repo /srv/test/Mega --env /srv/test/act
 python3 rsi/loop.py status
 ```
 
-`start` 在本地后台运行，保证电脑不休眠。受管终端会清理子进程时改用前台 `run` 并由本地进程管理工具托管。两者择一。只出现 PID 不能说明首轮成功。检查控制器进程、`rsi/run-l23-v3/controller.log` 和 `STATUS.json` 是否持续推进。默认运行目录为本地 `rsi/run-l23-v3/`，可用 `--state` 指定其他私有目录，在所有命令中保持一致。默认时长 6 小时、总轮次 24，示例的 8 小时和 50 轮只是一批实验预算。每次模型调用默认最多 900 秒，可用 `--turn-seconds` 调整。模型沿用 CLI 配置，也可显式传 `--model` 和 `--claude`。
+`start` 在本地后台运行，保证电脑不休眠。受管终端会清理子进程时改用前台 `run` 并由本地进程管理工具托管。两者择一。只出现 PID 不能说明首轮成功。检查控制器进程、`rsi/run-reuse-v4/controller.log` 和 `STATUS.json` 是否持续推进。默认运行目录为本地 `rsi/run-reuse-v4/`，可用 `--state` 指定其他私有目录，在所有命令中保持一致。默认时长 6 小时、总轮次 24，示例的 8 小时和 50 轮只是一批实验预算。每次模型调用默认最多 900 秒，可用 `--turn-seconds` 调整。模型沿用 CLI 配置，也可显式传 `--model` 和 `--claude`。
 
 默认带卡任务会校验[上游锁文件](upstream.lock.json)。同步后请在有 PyTorch 的机器执行 `python3 rsi/upstream_check.py`。首次执行请按[算子复用与上板说明](../docs/UPSTREAM_REUSE.md)完成两种缓存布局回归。参考来自同一 Git 提交，已同步且 audit 合格可复用缓存。规划会话收到关卡索引，另外三个角色分别在独立工作区读取对应源码和测试。开发测试的出处与复核依据都会保留。
 
 如果需要额外参考，可准备独立目录并给 doctor、start 和后续恢复命令加 `--references <本地目录>`。优先选取 [TPOT41 的全层设备函数](../docs/WORK_PLAN.md)、pypto-lib 的模型配置、HC/Engram 与层组实现，以及实际部署版本 vLLM-Ascend 的模型、量化和 Attention 代码。在目录内用 Markdown 注明版本与生效条件。仅收录允许模型阅读的 UTF-8 源码或 Markdown，排除隐藏文件、符号链接和整仓，最多 300 个文件、8 MiB。资料随各会话工作区提供，不作为候选上传到服务器。内容摘要随任务冻结。
+
+## v4 自动编译与回执
+
+带卡默认任务从锁定源码生成 [设备适配目录](../docs/DEVICE_REUSE.md)，doctor 打印其摘要。第一次 start 或 run 在远端隔离目录依次检查 6 个翻译单元，合编 target40.so，通过后用分配的卡执行单次和重复调用诊断。主机可选 `python3 rsi/device.py --host-check`。设备预检期间 round 可以保持在 0。检查 STATUS.json 中的 BUILDING_DEVICE_STAGES、preflight、device_sha，并逐个看 preflight.json 中的 builds、packages 和 detail。EDGE_PASS 只针对 FlashMLA→Wo 数值，其他探针可能还有编译错误。纯编译或数值失败交给子会话修复，超时及设备异常遵循下方恢复流程。preflight.json 针对初始提交，修复效果以当前候选的 evidence.json 为准。
+
+每轮从控制器重建同版设备目录，开发者对 build/reuse 或 upstream/ 的本地修改不会送入构建。可修改 csrc/target40/ 内适配器。独立检查器从 l2_l3_attn 起复测 B64 重入，并继续全前缀数值回归。任务表的 reuse 累积指定直接复用目标，device-reuse.json 记录静态调用位置和改写依据。物理调度必须提交 mega/target40/mpmd.json。静态记录仍需独立测试和复核确认实际执行。每卡 W4A8 对照和单次运行记录不能通过目标 W4A4 服务验收。
 
 ## 任务如何继续
 

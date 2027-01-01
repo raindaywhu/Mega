@@ -3,6 +3,7 @@
 import contextlib
 import fcntl
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -48,7 +49,7 @@ def overlay(d, files):
         path.write_text(source, encoding="utf-8")
 
 
-def build_args(root, src, dest):
+def build_args(root, src, dest, reuse=False):
     dirs = (
         "include",
         "include/ascendc",
@@ -59,9 +60,27 @@ def build_args(root, src, dest):
         platform.machine() + "-linux/include",
     )
     includes = ["-I" + str(root / q) for q in dirs if (root / q).is_dir()]
+    options = ["-std=c++17"]
+    if reuse:
+        options = [
+            "-std=c++20",
+            "-DFLASH_MLA_IS_BUILD_ON_ASCEND",
+            "--cce-res-usage",
+            "--cce-disable-vf-stack-reserved-ubuf",
+            "-fno-fast-math",
+            "-mllvm",
+            "-cce-aicore-dcpreload-args=false",
+            "-mllvm",
+            "-cce-loop-vfcall-specialization=false",
+            "-Icsrc",
+            "-Ibuild/reuse/include",
+            "-Ibuild/reuse/vllm_vf",
+            "-Ibuild/reuse/flash/csrc",
+            "-Ibuild/reuse/flash/csrc/3rdparty/kerutils/include",
+        ]
     return [
         str(root / "bin/bisheng"),
-        "-std=c++17",
+        *options,
         "-O2",
         "-shared",
         "-fPIC",
@@ -76,6 +95,85 @@ def build_args(root, src, dest):
     ]
 
 
+def unpack_device(d, package):
+    """Controller-generated files are kept outside the mutable candidate."""
+    files = package["files"]
+    if (
+        not files
+        or hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() != package["sha"]
+    ):
+        raise ValueError("device package digest mismatch")
+    for rel in files:
+        p = Path(rel)
+        if p.is_absolute() or ".." in p.parts or p.as_posix() != rel:
+            raise ValueError("bad device include path")
+    path = d / "build/reuse"
+    path.mkdir(parents=True, exist_ok=False)
+    overlay(path, files)
+    for rel, text in files.items():
+        dest = path / rel
+        if dest.read_bytes() != text.encode():
+            raise ValueError("device write mismatch")
+        dest.chmod(0o444)
+
+
+def inventory():
+    packages = {}
+    for dist in importlib.metadata.distributions():
+        name = (dist.metadata.get("Name") or "").lower().replace("_", "-")
+        if name.startswith(
+            ("deep-gemm", "deepgemm", "flash-mla", "flashmla", "vllm-ascend", "deep-select")
+        ):
+            headers = [str(f) for f in (dist.files or []) if f.suffix in (".hpp", ".h", ".asc")]
+            packages[name] = dict(
+                version=dist.version,
+                header_count=len(headers),
+                moe_headers=[h for h in headers if "moe" in h.lower()][:12],
+            )
+    return packages
+
+
+def edge_check(d, device):
+    try:
+        rc, log = call([sys.executable, "-m", "mega.check_reuse", "--device", str(device)], d, 150)
+    except TimeoutError:
+        return dict(status="NPU_TIMEOUT", detail="flash_wo_b64 diagnostic")
+    if rc < 0 or any(x in log.lower() for x in ("507011", "aicore timeout", "device task exception")):
+        return dict(status="NPU_RUNTIME_ERROR", detail=log[-1500:])
+    lines = [s for s in log.splitlines() if s.startswith("REUSE_RESULT=")]
+    if not rc and len(lines) == 1:
+        info = json.loads(lines[0].split("=", 1)[1])
+        if info.get("negative_control") is True and len(info.get("cases", [])) == 3:
+            return dict(status="EDGE_PASS", detail=info)
+    return dict(status="EDGE_FAIL", detail=log[-2000:])
+
+
+def preflight(req, d, root, stack):
+    reports = {}
+    report = dict(packages=inventory(), builds=reports, model_verified=False, trace_verified=False)
+    # Independent probes diagnose other groups even if one specialization fails.
+    probe_paths = sorted((d / "build/reuse").glob("*_probe.asc"))
+    for source in [p.relative_to(d).as_posix() for p in probe_paths] + ["csrc/target40.asc"]:
+        dest = "build/" + Path(source).stem + ".so"
+        args = build_args(root, source, dest, reuse=True)
+        try:
+            rc, log = call(args, d, 240, limit=8000)
+        except TimeoutError:
+            reports[source] = dict(status="BUILD_TIMEOUT", command=args)
+            continue
+        reports[source] = dict(status="COMPILED" if not rc else "NPU_BUILD_FAIL", command=args, log=log)
+        if not rc:
+            reports[source]["binary_sha256"] = hashlib.sha256((d / dest).read_bytes()).hexdigest()
+    main = reports["csrc/target40.asc"]
+    if main["status"] != "COMPILED":
+        return dict(status=main["status"], **report)
+    if not device_lock(stack, req["device"]):
+        return dict(status="DEVICE_BUSY", **report)
+    os.environ["TASK_QUEUE_ENABLE"] = "0"
+    result = edge_check(d, req["device"])
+    return dict(**result, **report)
+
+
 def develop(req, d, root, stack):
     device = req["device"]
     if device < 0:
@@ -84,7 +182,8 @@ def develop(req, d, root, stack):
         return dict(status="DEV_INCOMPLETE", detail="missing csrc/target40.asc")
     (d / "build").mkdir(exist_ok=True)
     try:
-        rc, log = call(build_args(root, "csrc/target40.asc", "build/target40.so"), d, 180)
+        args = build_args(root, "csrc/target40.asc", "build/target40.so", reuse="device_tree" in req)
+        rc, log = call(args, d, 240)
     except TimeoutError:
         return dict(status="BUILD_TIMEOUT")
     if rc:
@@ -97,6 +196,11 @@ def develop(req, d, root, stack):
     results = {}
     os.environ["TASK_QUEUE_ENABLE"] = "0"
     os.environ["PYTHONPATH"] = str(d) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    if "device_tree" in req and "l2_l3_attn" in req["checks"]:
+        edge = edge_check(d, device)
+        if edge["status"] != "EDGE_PASS":
+            return edge
+        results["flash_wo_b64"] = edge["detail"]
     # Smoke-test the newest slice, run its predecessors, then repeat the same
     # frozen candidate and driver with a fresh seed in a fresh test process.
     current, *previous = reversed(req["checks"])
@@ -150,7 +254,14 @@ def develop(req, d, root, stack):
                 results[name] = info
         except ValueError as exc:
             return dict(status="DEV_FAIL", detail={"stage": name, "test_seed": seed, "error": str(exc)})
-    return dict(status="DEV_TESTS_PASS", detail=results, model_verified=False, trace_verified=False)
+    return dict(
+        status="DEV_TESTS_PASS",
+        detail=results,
+        model_verified=False,
+        trace_verified=False,
+        binary_sha256=hashlib.sha256((d / "build/target40.so").read_bytes()).hexdigest(),
+        command=args,
+    )
 
 
 def execute(req):
@@ -214,6 +325,7 @@ def execute(req):
                 "rsi/SERVICE.md",
                 "docs/MEGAKERNEL_REVIEW.md",
                 "docs/UPSTREAM_REUSE.md",
+                "docs/DEVICE_REUSE.md",
             )
             .decode()
             .splitlines()
@@ -241,7 +353,7 @@ def execute(req):
         # Extract regular source files from the pinned snapshot without touching the checkout.
         archive = (
             git("archive", base, "csrc", "tests/host")
-            if mode not in ("custom", "develop")
+            if mode not in ("custom", "develop", "preflight")
             else git("archive", base)
         )
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
@@ -253,7 +365,19 @@ def execute(req):
                     raise RuntimeError("invalid archive path")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(tar.extractfile(member).read())
+        if "device_tree" in req:
+            unpack_device(d, req["device_tree"])
+        if mode == "preflight":
+            if device < 0 or "device_tree" not in req:
+                raise ValueError("preflight needs verified headers and assigned NPU")
+            return preflight(req, d, root, stack)
         if mode in ("custom", "develop"):
+            for files in (req.get("parent") or {}, req["files"]):
+                if any(
+                    Path(rel).is_absolute() or ".." in Path(rel).parts or Path(rel).parts[:1] == ("build",)
+                    for rel in files
+                ):
+                    raise ValueError("candidate cannot overlay build inputs")
             digest = hashlib.sha256(json.dumps(req["files"], sort_keys=True).encode()).hexdigest()
             if digest != req["sha"]:
                 raise RuntimeError("custom input hash mismatch")
@@ -360,6 +484,8 @@ def entry(req):
         if isinstance(e, sp.CalledProcessError) and e.output:
             msg = e.output.decode("utf-8", "replace")[-600:]
         result = {"status": "ENV_BLOCKED", "detail": msg[-900:]}
+    if "device_tree" in req:
+        result["device_sha"] = req["device_tree"]["sha"]
     result["trial_id"] = req.get("trial_id")
     result["sha"] = req.get("sha")
     print("MEGA_RECEIPT=" + json.dumps(result, ensure_ascii=True), flush=True)

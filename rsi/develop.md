@@ -2,10 +2,17 @@
 
 ## 公共入口
 
-- 在 csrc/target40.asc 实现一个混合生产入口，csrc/target40/ 放头文件，mega/target40/ 放绑定与回放。按静态 LayerDesc 和动态 StepDesc 在设备上循环。调试可指定开始层和层数，复用同一组真实设备函数。接口采用 extern "C"，给出参数类型、地址空间、布局和有效范围。固定程序以 C++17、dav-3510 构建 build/target40.so。每轮继承草稿，可以逐项接入，但未完成当前关必须给出首个缺失接口或数值错误。
-- 包含 csrc/attention_device.hpp，直接调用 mega::paged_team_body<Plan, Rows, Packed>，沿用独立入口作回归。把 slots 映射和结果转换放进设备。初始化仅在入口进行一次。明确核内、跨 block 与跨 rank 三类同步。随源码提供从真实调度导出的代表性窗口 mega/target40/mpmd.json，前驱与读写格式见 rsi/mpmd.py 和复核文档，避免为过检查编造顺序。每个物理 AIC/AIV 的计算分时独占。Attention 按 Token 分波，目的端按专家整批聚合。禁止逐层返回主机、黑盒嵌套发射、硬编码输出或跳过空工作参与者。
+- 在 csrc/target40.asc 实现一个混合生产入口，csrc/target40/ 放头文件，mega/target40/ 放绑定与回放。按静态 LayerDesc 和动态 StepDesc 在设备上循环。调试可指定开始层和层数，复用同一组真实设备函数。接口采用 extern "C"，给出参数类型、地址空间、布局和有效范围。固定程序以 C++20、dav-3510 构建 build/target40.so。每轮继承草稿，可以逐项接入，但未完成当前关必须给出首个缺失接口或数值错误。
+- 先接 csrc/target40/ 的设备适配器，保留当前 B64 诊断 ABI 和 R28 独立对照。诊断函数不能冒充生产入口。把 slots 映射和结果转换放进设备。初始化仅在入口进行一次。明确核内、跨 block 与跨 rank 三类同步。随源码提供从真实调度导出的代表性窗口 mega/target40/mpmd.json，前驱与读写格式见 rsi/mpmd.py 和复核文档，避免为过检查编造顺序。每个物理 AIC/AIV 的计算分时独占。Attention 按 Token 分波，目的端按专家整批聚合。禁止逐层返回主机、黑盒嵌套发射、硬编码输出或跳过空工作参与者。
 - 用真实部署版本对齐各算子量化和 Scale。合成权重只用于开发回归。单卡可回放逻辑 EP，路由、共享专家及选中专家的 GEMM、激活和合并仍必须真实执行。多卡收发和 checkpoint 由现场独立评测验收。
 
 ## 上游实现与复核
 
-读 docs/UPSTREAM_REUSE.md 和本轮 upstream/INDEX.md。针对 focus 组追踪调用条件、API、JIT、布局、调度、核内同步和原测试。只迁移当前关卡需要的功能，保留许可要求和来源。记录哪一段复用了原有 tile、哪些同步及访存需要重写、哪些精度边界保持不变。必须能指出独立对照与可检错的反例。核对上游测试是否仅模拟了后端，实际设备路径必须另验。远端只有 Mega、候选和已装环境，不能依赖子会话的 upstream/ 目录。
+读 docs/DEVICE_REUSE.md、device-preflight.json、docs/UPSTREAM_REUSE.md 和本轮 upstream/INDEX.md。针对 focus 组追踪调用条件、API、JIT、布局、调度、核内同步和原测试。只迁移当前关卡需要的功能，保留许可要求和来源。记录哪一段复用了原有 tile、哪些同步及访存需要重写、哪些精度边界保持不变。必须能指出独立对照与可检错的反例。核对上游测试是否仅模拟了后端，实际设备路径必须另验。远端只有 Mega、候选和已装环境，不能依赖子会话的 upstream/ 目录。
+
+
+## 直接调用协议
+
+- build/reuse 是当前轮可编译的已验证头文件，先查 manifest.json，按 csrc/target40/ 的适配器真实调用。构建已提供 -Icsrc、DeepGEMM、FlashMLA、kerutils 和 vllm_vf 的包含目录。只能修改允许的 Mega 适配文件，不要改生成目录。诊断保留 mega_flash_wo_b64 和 mega/check_reuse.py 所需的 20 指针 ABI。
+- 任务表 reuse 数组按关累加。仅 include 不构成调用。不得在测试、死分支、诊断专用路径中伪造生产使用。确有布局、设备 ABI 或精度冲突，按 docs/DEVICE_REUSE.md 在 mega/target40/ports.json 记录键名及 reason、source、file、symbol、differential，必须有真实代码和能失败的独立对照。生产与诊断均需运行真实计算。审核者沿调用链核实结果确实被消费。
+- 先修编译和同步再优化。一个阶段独占原网格。不要把 32 组 MegaMoE 直接裁成子网格。A4W4 的 deep_gemm_pod 依赖可通过预检查看头文件清单，设备源码不可得时保留复用协议并补 A4 路径。W4A8 仅作控制。

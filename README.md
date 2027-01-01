@@ -4,7 +4,7 @@
 
 **自主迭代**　[本地 Agent 交接指令](rsi/START.md)和[运行说明](rsi/README.md)可启动本地 Claude CLI 经 SSH 上板。默认任务从 [L2 Full → L3 Reuse 真实跨层计算](rsi/l2_l3.md)开始，扩展到 L0–39、跨卡通信、整步生成和吞吐对照。仓库尚未实现完整 40 层模型入口，开发检查点不能作为模型验收。
 
-**算子复用与 RSI v3**　按[操作说明](docs/UPSTREAM_REUSE.md)同步上游，运行 CPU 差分和 950DT 布局检查。[新版提示词](rsi/START.md)从 L2→L3 推进到 40 层单入口与真实服务吞吐。[任务表](rsi/mission.json)为每关分发固定版本的源码和测试。缓存新增 64 行 C2 页、独立页跨度及 FlashMLA 288/528 字节行。旧 R28 的性能数据不代表新路径的实测值。
+**设备函数复用与 RSI v4**　[单入口源码](csrc/target40.asc)在 B64 下将 FlashMLA Decode 的 FP8 数据和列布局 scale 直接交给 DeepGEMM Wo。支持同一次启动内切换长路索引再算一次，检测事件和工作区重入。该诊断尚待 950DT 编译与实测。[设备接入说明](docs/DEVICE_REUSE.md)列出已改造的投影、打分、mHC、Gate、W4A8 对照及待接入的 A4W4 路径。[上游同步](docs/UPSTREAM_REUSE.md)后默认由控制器生成设备头并送至远端构建。
 
 **设计与约束**　[设计复核与实验顺序](docs/MEGAKERNEL_REVIEW.md)给出高吞吐调度依据。R28 已提取[可复用设备函数](csrc/attention_device.hpp)。RSI 分三步验证 L2→L3，加入[物理核与缓冲依赖检查](rsi/mpmd.py)，分别记录可继续开发的版本和实测领先原生的版本。旧任务请按[迁移说明](rsi/README.md)切换。
 

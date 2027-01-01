@@ -66,7 +66,12 @@ python3 -I JUDGE CANDIDATE DEVICE SEED INCUMBENT
 | proof 新字段 | 要求 |
 | --- | --- |
 | stack_id、precision_id、moe_backend、survey_id | 非空字符串，定位部署软件、逐算子精度、实际专家后端与预选报告。报告应能还原共享及路由权重、实际输入格式和 MMA |
+| native_routed_precision、routed_precision | 当前默认任务均须为 W4A4，分别由原生和候选的实际路由专家运行证据确定 |
+| shared_precision、candidate_moe_backend、moe_trace | 逐项为非空字符串，记录共享专家精度、候选后端标识和可复核的实际数据面证据。共享精度随基线冻结。公开版 W4A8 只能用于开发 |
 | native_backend | cann 或 flashmla_deepselect，必须属于最快合格路径 |
 | baseline_survey | 对象，键恰好为 cann 和 flashmla_deepselect。每项成功时包含 eligible 为 true、可查的 trace 字符串与有限正数 tokens_s_card。无法参加时包含 eligible 为 false 和非空 reason |
 
 控制器会在第一次合格测量后冻结上述字段和预选对象，包括预选分数。切换版本、流量、精度或基线后使用新状态目录。程序只检查回执数据，硬件采集、trace 真实性及资格判定由独立评测器负责。
+
+
+评测时控制器已经在候选目录及父版本中放入同摘要的 build/reuse。按 rsi/remote.py 的 build_args(..., reuse=True) 从两个源码树分别构建，不能复用某个候选的二进制，也不能重新拉取浮动版本。记录每个产物摘要和实测加载路径。独立验证部署中实际运行的激活与权重量化、路由、共享专家及 EP8。若部署配置与 W4A4 目标不同，单列差异和开发数据，不修改证据来通过门槛。

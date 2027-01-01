@@ -13,6 +13,7 @@ PLAN = "mega/target40/mpmd.json"
 HERE = Path(__file__).resolve().parent
 SOURCES = [
     PLAN,
+    "mega/target40/ports.json",
     "csrc/target40.asc",
     "csrc/attention_device.hpp",
     "csrc/paged.hpp",
@@ -67,6 +68,8 @@ def brief(g):
         + (HERE / "develop.md").read_text(encoding="utf-8")
         + "\n"
         + (HERE / protocol).read_text(encoding="utf-8")
+        + "\n当前必须直接接入或给出具体移植依据的算子 "
+        + ", ".join(g.get("reuse", []))
         + "\n阶段 "
         + g["name"]
         + "。可写文件 "
@@ -244,6 +247,17 @@ def paired_result(q, gate, baseline_kind, seed):
     contract = [p["workload_id"], p["ttft_limit_ms"], p["tpot_limit_ms"]]
     if gate.get("native_routes"):
         contract.extend(native_contract(p, gate["native_routes"]))
+    if gate.get("routed_precision"):
+        if (
+            p.get("routed_precision") != gate["routed_precision"]
+            or p.get("native_routed_precision") != gate["routed_precision"]
+            or not all(
+                isinstance(p.get(k), str) and p[k].strip()
+                for k in ("shared_precision", "moe_trace", "candidate_moe_backend")
+            )
+        ):
+            raise ValueError("missing target MoE precision or device trace")
+        contract.extend([p["routed_precision"], p["shared_precision"]])
     if gate.get("contract") is not None and gate["contract"] != contract:
         raise ValueError("workload or SLO drift")
     blocks = q.get("abba")
