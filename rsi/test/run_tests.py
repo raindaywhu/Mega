@@ -50,15 +50,24 @@ with tempfile.TemporaryDirectory() as tmp:
     ssh.write_text("#!/bin/sh\nexec bash -s\n")
     ssh.chmod(0o700)
     env["PATH"] = str(d) + os.pathsep + env["PATH"]
+    waiting = run(d / "default", 1, via="ssh")
+    assert waiting["next_gate"] == "l2_l3" and waiting["status"] == "WAIT_ASSIGNED_DEVICE"
+    assert waiting["round"] == 0
+    print("PASS first development gate is L2 -> L3, no proxy fallback")
+    # Keep the optional proxy regression isolated from the default campaign.
+    probe = read(root / "probe.json")
+    probe["base"] = "HEAD"
+    proxy = d / "probe.json"
+    proxy.write_text(json.dumps(probe))
     x = d / "scratch"
     env["replan_test"] = "1"
-    r = run(x, 1, via="ssh")
+    r = run(x, 1, "--mission", str(proxy), via="ssh")
     assert r["status"] == "BUDGET_ENDED"
     assert read(x / "round-0001/evidence.json")[0]["detail"]["first_error"]["layer"] == 24
     run(x, 3, action="stop", via="ssh")
-    assert run(x, 3, via="ssh")["status"] == "STOPPED"
+    assert run(x, 3, "--mission", str(proxy), via="ssh")["status"] == "STOPPED"
     (x / "STOP").unlink()
-    r = run(x, 8, via="ssh")
+    r = run(x, 8, "--mission", str(proxy), via="ssh")
     assert [t["status"] for t in r["history"]] == ["HOST_WRONG", "DUPLICATE", "DUPLICATE", "HOST_PASS"]
     assert r["depth"] == 1 and r["status"] == "WAIT_ASSIGNED_DEVICE" and r["policy"]
     assert read(x / "round-0004/evidence.json")[0]["passed"]["host"]["cases"] == 10

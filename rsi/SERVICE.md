@@ -23,6 +23,8 @@ python3 -I JUDGE CANDIDATE DEVICE SEED INCUMBENT
 
 两个源码目录都基于本次固定的 Git SHA 叠加候选文件。评测器独立构建、记录二进制和配置摘要，不复用开发阶段的临时产物。无 INCUMBENT 时 A 为同卡同栈原生 vLLM-Ascend，B 为候选。首次突破前一直使用原生对照。有 INCUMBENT 时 A 为已验证最佳实现，B 为新候选，继续记录原生锚点以识别漂移。相同权重、逐算子精度、卡数、并行拓扑、请求、种子和缓存策略。至少两个 ABBA 配对，预热、测量窗口、显著性方法和业务流量权重均在运行前确定。不能事后选取最好批次。
 
+保留同一批设备函数分段启动的诊断版本，独立对照常驻版本，分离单算子差异与跨层融合收益。它不充当原生或最佳版基线。
+
 1. 先做多步数值、质量与依赖核对。检查 HC、Engram、窗口和压缩 KV、重选索引、路由、真实跨 rank 收发与合并、logits、普通生成步及启用 DSpark 时的接受和回滚。检查物理核分时表，无占位、回退或隐含独立启动。
 2. 单独采集每个 rank 的实际设备 trace 和层级证据，核对每次目标前向一次启动及 L0–L39 顺序。独立通信 launch 不能算进主干一次启动。记录 embedding、LM Head、草稿、校验、提交、采样及整步总启动数。若主干之外还有独立入口，明确整步未单核。保留复核所需的原始证据，返回脱敏标识。
 3. 性能测量关闭调试写回和 profiler。覆盖 B16/32/64/96/128、长上下文和长度混合，区分冷、热缓存和稳态流量。分母为稳态墙钟秒 × 分配卡数，分子仅计最终提交给请求的输出 token。剔除预热、padding、重放、被拒绝或回滚的草稿。固定相同质量和 TTFT/TPOT P95 上限，拒绝队列持续增长的场景。保存逐轮原始数据与最慢 rank 的分析，指标计算、SLO 与显著性判断均由独立评测器负责。
@@ -38,6 +40,7 @@ python3 -I JUDGE CANDIDATE DEVICE SEED INCUMBENT
 | proof.metric | committed_output_tokens_per_s_per_card |
 | proof.pairing, proof.pairs | ABBA，整数至少 2 |
 | proof.ttft_p95_ms, proof.tpot_p95_ms | 有限正数，分别不超过 proof.ttft_limit_ms、proof.tpot_limit_ms |
+| proof.dp、proof.tp、proof.ep、proof.batch_per_rank | 默认任务分别为整数 8、1、8、64，proof.world_size 为 8。报告每卡 64 活跃请求的主测点。全局 B64 和其他次要批量单列，不得混用 |
 | proof.world_size, proof.ranks | 正整数，以及按 rank 从 0 开始排列的等长列表。每项含整数 rank、launches 等于 1、layers 等于完整的 0 至 39 整数列表、非空字符串 trace |
 | proof 中的布尔字段 | weights、matched_precision、same_traffic、same_cache、same_topology、multistep_correct、quality、ttft_slo、tpot_slo、stable_queue、no_stubs、no_fallback、no_resource_conflicts、generation_accounted、moe_communication 均须由证据支持且为真 |
 

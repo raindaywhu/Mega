@@ -2,7 +2,7 @@
 
 **目标**　在昇腾 950DT 上，每个 rank 用一次常驻混合 Kernel 启动，执行 DeepSeek V4.1-Flash 的全部 40 层 Decode 主干。层内覆盖 Attention、MoE 及所需通信，层间在设备端交接状态。高吞吐场景按相同质量和时延限制下的有效输出 token/s/卡验收。
 
-**自主迭代**　[本地 Agent 交接指令](rsi/START.md)和[运行说明](rsi/README.md)可启动本地 Claude CLI 经 SSH 上板。默认任务从 40 层控制流继续推进真实算子、跨卡通信、整步生成和吞吐对照。仓库尚未实现完整 40 层模型入口，开发检查点不能作为模型验收。
+**自主迭代**　[本地 Agent 交接指令](rsi/START.md)和[运行说明](rsi/README.md)可启动本地 Claude CLI 经 SSH 上板。默认任务从 [L2 Full → L3 Reuse 真实跨层计算](rsi/l2_l3.md)开始，扩展到 L0–39、跨卡通信、整步生成和吞吐对照。仓库尚未实现完整 40 层模型入口，开发检查点不能作为模型验收。
 
 **当前进度**　[Round 28](docs/round28.md) 的 H64 静态混合内核已支持直接读取滑窗 MXFP8 与压缩 MXFP4 页。两个 32 头半块共享一次 KV 搬入，AIC 和两个 AIV 分时复用各自的计算资源。B64、H64、TopK512 的 packed 内核 profiler 中位数为 66.18 µs，Event P50 为 88.76 µs。原生比较需要同卡重测。
 
@@ -10,7 +10,8 @@
 
 | 入口 | 用途 |
 | --- | --- |
-| [RSI 任务](rsi/mission.json)和[服务评测协议](rsi/SERVICE.md) | 12 个阶段、数值回归、同卡配对、失败恢复和持续搜索 |
+| [RSI 任务](rsi/mission.json)和[服务评测协议](rsi/SERVICE.md) | 10 个阶段、数值回归、同卡配对、失败恢复和持续搜索 |
+| [B64 / EP8 设备设计](docs/MegaKernel_B64_EP8.md)和[路由回放](tools/mega_route_replay.py) | 常驻混合入口、资源分时、按专家聚合和分波代价 |
 | [全层工作计划](docs/WORK_PLAN.md) | TPOT41 与 PyPTO 源码对照、40 层分工、资源复用、验证和交接 |
 | [Round 28 量化对照](docs/R28_TO_LAYER.md) | Attention 子模块的同卡三种子回归及指标边界 |
 | [量化入口](mega/packed_decode.py) 和 [配对测试](mega/compare_qsmla.py) | 比较原生 QSMLA、预解析 slots 的量化核心及包含映射和输出转换的 Mega |

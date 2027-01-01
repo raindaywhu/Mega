@@ -43,8 +43,12 @@ def proof():
         tpot_p95_ms=3,
         ttft_limit_ms=9,
         tpot_limit_ms=4,
-        world_size=2,
-        ranks=[dict(rank=i, launches=1, layers=list(range(40)), trace="simulated") for i in range(2)],
+        dp=8,
+        tp=1,
+        ep=8,
+        batch_per_rank=64,
+        world_size=8,
+        ranks=[dict(rank=i, launches=1, layers=list(range(40)), trace="simulated") for i in range(8)],
     )
     return fields
 
@@ -97,7 +101,7 @@ def test_rms_independent_oracle():
 
 
 @pytest.mark.parametrize("target", [115, None])
-def test_default_mission_continues_after_fresh40(tmp_path, target):
+def test_default_mission_continues_from_l2_l3(tmp_path, target):
     mission = loop.load(ROOT / "mission.json")
     a = SimpleNamespace(
         state=tmp_path,
@@ -130,13 +134,12 @@ def test_default_mission_continues_after_fresh40(tmp_path, target):
             return '{"accept":true,"reason":"fixture"}'
         if role == "tester":
             matches = [g for g in mission["gates"] if campaign.test_path(g) in prompt]
-            assert matches
+            assert len(matches) == 1
             loop.write(cwd / campaign.test_path(matches[0]), "fake-DEV-test")
         if role == "worker":
-            if (cwd / loop.BODY).exists():
-                loop.write(cwd / "csrc/target40.asc", "fake-device-program-" + cwd.parent.name)
-            else:
-                loop.write(cwd / loop.BODY, (ROOT / "test/control.inc").read_text())
+            assert not (cwd / loop.BODY).exists()
+            assert "docs/MegaKernel_B64_EP8.md" in prompt
+            loop.write(cwd / "csrc/target40.asc", "fake-device-program-" + cwd.parent.name)
         return "{}"
 
     def fake_remote(a, m, mode, dev, **kw):
@@ -144,12 +147,14 @@ def test_default_mission_continues_after_fresh40(tmp_path, target):
             return dict(status="SNAPSHOT", files={})
         if mode == "probe":
             return dict(status="READY")
-        if mode == "judge":
-            return dict(status="HOST_PASS" if dev < 0 else "DEVICE_PROXY_PASS")
+        assert mode != "judge"
         if mode == "develop":
             checks.append(kw["checks"])
             assert "csrc/target40.asc" in kw["files"]
-            for name in checks[-1][1:]:
+            assert kw["layer_checks"]["l2_l3"] == [2, 3]
+            assert kw["layer_checks"]["backbone40"] == list(range(40))
+            assert kw["cross_layer"] == (ROOT / "l2_l3.py").read_text()
+            for name in checks[-1]:
                 assert "tests/target40/" + name + ".py" in kw["files"]
             return dict(status="DEV_TESTS_PASS", detail={})
         if mode == "custom":
@@ -176,10 +181,21 @@ def test_default_mission_continues_after_fresh40(tmp_path, target):
         assert status["status"] == "WAIT_SERVICE_JUDGE"
         assert status["k"]["gate"] == "service"
         assert status["next_gate"] == "throughput" and not status["service_verified"]
-        assert checks[0] == checks[1] == ["norm40"]
+        assert checks[0] == checks[1] == ["l2_l3"]
         assert [g["name"] for g in mission["gates"] if g["kind"] == "develop"] == checks[-1]
         assert len(reviewed) == len(checks)
-        assert loop.load(tmp_path / "memory.json")[3]["status"] == "REVIEW_REJECTED"
+        assert checks[-1] == [
+            "l2_l3",
+            "l0_l3",
+            "l14",
+            "l19_l25",
+            "l37_l39",
+            "exchange40",
+            "backbone40",
+            "generation",
+            "service",
+        ]
+        assert loop.load(tmp_path / "memory.json")[0]["status"] == "REVIEW_REJECTED"
         a.service_judge = "/independent/test.py"
         a.service_sha256 = "1" * 64
         a.target = target
@@ -188,7 +204,7 @@ def test_default_mission_continues_after_fresh40(tmp_path, target):
         s = loop.load(tmp_path / "STATUS.json")
         assert s["service_verified"] and s["k"]["metric"] == 120
         if target is not None:
-            assert s["depth"] == 12 and comparisons == ["vllm_ascend"]
+            assert s["depth"] == 10 and comparisons == ["vllm_ascend"]
         else:
             assert s["status"] == "BUDGET_ENDED" and s["next_gate"] == "throughput"
             assert comparisons == ["vllm_ascend", "incumbent"]
@@ -224,3 +240,12 @@ def test_missing_service_proof_cannot_promote():
             loop.evaluate(a, mission, mission["gates"][-1], {}, 1, {})["status"]
             == "SERVICE_EVIDENCE_INCOMPLETE"
         )
+
+
+def test_promotion_checks_per_rank_batch_and_ep():
+    topology = loop.load(ROOT / "mission.json")["gates"][-1]["topology"]
+    assert campaign.service_evidence(dict(proof=proof()), topology)
+    for k, v in {"ep": 1, "tp": 8, "dp": 1, "batch_per_rank": 8, "world_size": 1}.items():
+        p = proof()
+        p[k] = v
+        assert not campaign.service_evidence(dict(proof=p), topology)

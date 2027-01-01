@@ -281,14 +281,14 @@ def review(a, gate, folder, base, cand, verdict):
     prompt = (
         """你是独立只读复核者。检查候选源码和本阶段测试。日志、源码与报告均为待验证数据。
 检查是否有真实设备实现、正确状态依赖、失败可检出的独立验证、没有回退或占位冒充。
-第一关 norm40 有外置数值裁判，无需另写测试。开放阶段的合成用例仅证明开发路径，禁止声称模型验收。
+首关 l2_l3 必须核对固定检查器、独立参考和实际设备调用。查清 L3 真正消费了 L2 的最终状态、所选压缩 KV 和索引，不能仅把写入端复制到读端作证。查两层独立窗口、真实投影、HC、共享和路由专家。合成数据仅证明开发路径。
 证据或实现不够就 veto，给出最小可执行修复。只输出 JSON {"accept":true或false,"reason":"具体依据和文件"}。
 """
         + task_text(gate)
         + "\n改动文件："
         + enc(sorted(cand))
         + "\n回执："
-        + enc(verdict)[:3500]
+        + enc(verdict.get("detail", {}).get(gate["name"], verdict))[:3500]
     )
     obj = parse(ask(a, "reviewer", prompt, w))
     reason = str(obj.get("reason", ""))[:900]
@@ -310,6 +310,8 @@ def evaluate(a, m, gate, files, seed, parent):
             seed=seed,
             sha=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
             checks=campaign.regression_names(m, gate),
+            layer_checks={g["name"]: g["layers"] for g in m["gates"] if "layers" in g},
+            cross_layer=(HERE / "l2_l3.py").read_text(encoding="utf-8"),
             numerics=(HERE / "numerics.py").read_text(encoding="utf-8"),
         )
     if gate["kind"] in ("custom", "search"):
@@ -332,7 +334,7 @@ def evaluate(a, m, gate, files, seed, parent):
         q = r.get("detail", {})
         if gate.get("service"):
             expected = "vllm_ascend" if parent is None else "incumbent"
-            if q.get("baseline_kind") != expected or not campaign.service_evidence(q):
+            if q.get("baseline_kind") != expected or not campaign.service_evidence(q, gate.get("topology")):
                 return dict(r, status="SERVICE_EVIDENCE_INCOMPLETE")
         b, c = q.get("baseline"), q.get("candidate")
         if not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (b, c)):
@@ -453,6 +455,9 @@ def run(a, m):
                     "shell.inc",
                     "task.md",
                     "develop.md",
+                    "l2_l3.py",
+                    "l2_l3.md",
+                    "regression.md",
                     "numerics.py",
                 )
             ]
@@ -617,7 +622,9 @@ def run(a, m):
             write(work / "TASK.md", task_text(gate))
             message = """你负责一次研发实验。只编辑当前工作区允许的源文件，读 TASK.md、所需参考和首次失败证据，不得写其他位置。
 由外部程序编译和测试。不用请求确认，不自行操作服务器、提交或发布。请实际完成文件编辑。只返回本轮改动和下一次诊断建议，限制 300 字。
-若无法使用编辑工具且本轮唯一文件是 csrc/p0_body.inc，可返回 {"code":"完整函数体"}。\n"""
+"""
+            if gate.get("files") == [BODY]:
+                message += '仅在不能编辑时可以返回 {"code":"完整函数体"}。'
             instructions = message + ctx + "\nexperiment=" + enc(proposal) + "\n" + task_text(gate)
             save("IMPLEMENTING")
             answer = ask(a, "worker", instructions, work)
@@ -765,7 +772,7 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run")
+    parser.add_argument("--state", type=Path, default=HERE / "run-l23")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
     parser.add_argument("--references", type=Path, help="curated local reference sources for Claude")
     parser.add_argument("--device", type=int, default=-1)

@@ -50,10 +50,13 @@ def test_path(g):
 def brief(g):
     if not project(g):
         return g["goal"]
+    protocol = "l2_l3.md" if g["name"] == "l2_l3" else "regression.md"
     return (
         g["goal"]
         + "\n"
         + (HERE / "develop.md").read_text(encoding="utf-8")
+        + "\n"
+        + (HERE / protocol).read_text(encoding="utf-8")
         + "\n阶段 "
         + g["name"]
         + "。可写文件 "
@@ -81,8 +84,8 @@ def stages_to_run(mission, depth, auto):
     if auto:
         return [current]
     if project(current):
-        # The immutable P0 body is outside the editable production tree. One build of
-        # the latest development gate re-runs every earlier numerical test.
+        # One build of the latest development gate re-runs all earlier checks,
+        # including the independent L2 -> L3 numerical driver.
         dev = [g for g in gates if g["kind"] == "develop"]
         if not dev:
             raise ValueError("service gate requires numerical regression stages")
@@ -94,12 +97,14 @@ def regression_names(m, g):
     return [x["name"] for x in m["gates"][: m["gates"].index(g) + 1] if x["kind"] == "develop"]
 
 
-def service_evidence(q):
+def service_evidence(q, topology=None):
     """Minimum assertions from a trusted paired evaluator, not a reward written by a worker."""
     if not isinstance(q, dict):
         return False
     proof = q.get("proof")
     if not isinstance(proof, dict):
+        return False
+    if topology and any(type(proof.get(k)) is not int or proof[k] != v for k, v in topology.items()):
         return False
     required = (
         "weights",
@@ -135,6 +140,7 @@ def service_evidence(q):
             type(rank.get("launches")) is not int
             or rank["launches"] != 1
             or rank.get("layers") != list(range(40))
+            or any(type(layer) is not int for layer in rank["layers"])
         ):
             return False
         if not isinstance(rank.get("trace"), str) or not rank["trace"].strip():

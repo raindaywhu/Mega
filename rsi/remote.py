@@ -92,7 +92,8 @@ def develop(req, d, root, stack):
         return dict(status="NPU_BUILD_FAIL", detail=log)
     if not device_lock(stack, device):
         return dict(status="DEVICE_BUSY")
-    # Run the pinned numerical oracle first, then every accepted integration check.
+    # The independent author supplies the inputs and reference, never the first verdict.
+    (d / "_rsi_l2_l3.py").write_text(req["cross_layer"], encoding="utf-8")
     (d / "_rsi_norm.py").write_text(req["numerics"], encoding="utf-8")
     results = {}
     os.environ["TASK_QUEUE_ENABLE"] = "0"
@@ -106,6 +107,8 @@ def develop(req, d, root, stack):
         marker = "RMS_RESULT=" if norm else "DEV_RESULT="
         if not (d / test).is_file():
             return dict(status="DEV_INCOMPLETE", detail="missing " + test)
+        if name == "l2_l3":
+            test = "_rsi_l2_l3.py"
         try:
             rc, log = call(
                 [sys.executable, test, str(device), str(req["seed"])],
@@ -124,9 +127,12 @@ def develop(req, d, root, stack):
             if (
                 not isinstance(info, dict)
                 or type(info.get("cases")) is not int
-                or info["cases"] < (6 if norm else 2)
+                or info["cases"] < (6 if norm else 3 if name == "l2_l3" else 2)
             ):
                 raise ValueError("invalid case count")
+            layers = req["layer_checks"].get(name)
+            if layers and (info.get("layers") != layers or any(type(i) is not int for i in info["layers"])):
+                raise ValueError(f"expected ordered layer coverage {layers}")
             if not norm and (
                 info.get("negative_control") is not True
                 or not info.get("evidence")
@@ -185,8 +191,33 @@ def execute(req):
         return result
 
     if mode == "snapshot":
+        # Diagnostic probe.json can point to a revision predating the design.
+        extras = (
+            git(
+                "ls-tree",
+                "-r",
+                "--name-only",
+                base,
+                "--",
+                "docs/MegaKernel_B64_EP8.md",
+                "tools/mega_route_replay.py",
+                "rsi/l2_l3.py",
+                "rsi/SERVICE.md",
+            )
+            .decode()
+            .splitlines()
+        )
         archive = git(
-            "archive", base, "csrc", "mega", "plans", "tests", "scripts", "README.md", "docs/WORK_PLAN.md"
+            "archive",
+            base,
+            "csrc",
+            "mega",
+            "plans",
+            "tests",
+            "scripts",
+            "README.md",
+            "docs/WORK_PLAN.md",
+            *extras,
         )
         files = {}
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
