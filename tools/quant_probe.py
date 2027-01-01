@@ -39,6 +39,23 @@ def main():
         print(f"width {width} bit_equal={torch.equal(got, ref)} maxdiff={diff}")
         if not torch.equal(got, ref):
             raise AssertionError(f"width {width} mismatch")
+    lib.quant_decode_vec_launch.restype = ctypes.c_int
+    lib.quant_decode_vec_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p]
+    payload = quantize_rows(values, 544)
+    ref = unpack_rows(payload)
+    src = payload.npu()
+    dst = torch.empty((rows, 512), dtype=torch.uint16, device="npu")
+    if lib.quant_decode_vec_launch(src.data_ptr(), dst.data_ptr(), rows, stream):
+        raise RuntimeError("vector probe launch rejected arguments")
+    torch.npu.synchronize()
+    got = dst.cpu().view(torch.bfloat16)
+    print(f"vector width 544 bit_equal={torch.equal(got, ref)} maxdiff={(got.float()-ref.float()).abs().max().item()}")
+    if not torch.equal(got, ref):
+        bad = (got[0] != ref[0]).nonzero().flatten()
+        print("row0 bad count", bad.numel(), "first", bad[:24].tolist())
+        print("got", got[0, bad[:8]].float().tolist(), "ref", ref[0, bad[:8]].float().tolist())
+    if not torch.equal(got, ref):
+        raise AssertionError("vector width 544 mismatch")
     lib.quant_gather_launch.restype = ctypes.c_int
     lib.quant_gather_launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint] * 5 + [ctypes.c_void_p]
     g = torch.Generator().manual_seed(11)
