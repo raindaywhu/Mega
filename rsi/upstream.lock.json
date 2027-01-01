@@ -11,6 +11,11 @@
     "flashmla": {
       "url": "https://github.com/deepseek-ai/FlashMLA.git",
       "commit": "98cea9223f942d0dac14e19a7151da860207d169"
+    },
+    "pod": {
+      "url": "https://github.com/baimangmang3/DeepGEMM-Ascend-public.git",
+      "commit": "5b92e1354ea343784a65ec564bdd7ff173cd4ca8",
+      "ref": "refs/heads/develop/main"
     }
   },
   "groups": {
@@ -128,7 +133,14 @@
       "deepgemm/deep_gemm/include/deep_gemm/mega_gate.hpp": "b60190af25504401ebb072b049071e025795177e3475d716f72dcf1ac16133d7",
       "deepgemm/deep_gemm/include/deep_gemm/layout/mega_gate.hpp": "56f87ef89b5f91ed5dca8eaced8591235d20d62c84e1b8310d676cb6bc77f04c",
       "deepgemm/deep_gemm/include/deep_gemm/scheduler/mega_gate.hpp": "81ace49f27ea8a80201b90a2b39939ab566d5c74fe4df0b49f688bcec5044bbf",
-      "deepgemm/deep_gemm/include/deep_gemm/simd/mega_gate.hpp": "3875e7bc11f47e07ee8e4fa21f6a566a84201920bc61c84ce302eec37cd03064"
+      "deepgemm/deep_gemm/include/deep_gemm/simd/mega_gate.hpp": "3875e7bc11f47e07ee8e4fa21f6a566a84201920bc61c84ce302eec37cd03064",
+      "pod/csrc/jit_kernels/mega_mhc.hpp": "ba5df5d05ce8818096e43e722d4f63cfc8744cf2ee2c4e4a73787cd9a0a86dc2",
+      "pod/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp": "37f8144514f29c2c0cb28944d5b542b98c29e6388c6587f47d58cdc4e84c6e55",
+      "pod/deep_gemm/include/deep_gemm/mega_mhc.hpp": "c43a3ba3561b721eb48eeaa829cfbf281d8b8a8f6e21cc43aeeeba9fa6a2a4ab",
+      "pod/deep_gemm/include/deep_gemm/mega_mhc_epilogue.hpp": "64e27962bf2d1a5ed16730e4c1f7adb3556ca8b3a2ba23f5d0ede0a53eaaf338",
+      "pod/deep_gemm/include/deep_gemm/simd/mega_mhc.hpp": "1db47ab3054f09c64063051d4f47beea0b73c544b89f12c5c9c74ee36f84200f",
+      "pod/deep_gemm/include/deep_gemm/simd/mega_mhc_epilogue.hpp": "a80d11064a4efabd1150a7a2881ccb4e1021dc761f1d36cd568510b6da56e7d4",
+      "pod/tests/test_mega_mhc.py": "87098b0350debd1e3788b3fcf513da8983330a5e09824e46d7489a2092e2d897"
     },
     "engram": {
       "vllm/vllm_ascend/models/deepseek_v41/engram/layer.py": "f28b89818956e473b6eeb5149924600073d01e4aed3e6a3152626359c70122db",
@@ -173,7 +185,34 @@
       "deepgemm/deep_gemm/include/deep_gemm/simd/mega_moe.hpp": "728d9e5f56b0c72ba70cb6a6161111c10199fb1d9ce764dfab0dbfccb39d54bc",
       "deepgemm/deep_gemm/include/deep_gemm/layout/mega_gate.hpp": "56f87ef89b5f91ed5dca8eaced8591235d20d62c84e1b8310d676cb6bc77f04c",
       "deepgemm/deep_gemm/include/deep_gemm/scheduler/mega_gate.hpp": "81ace49f27ea8a80201b90a2b39939ab566d5c74fe4df0b49f688bcec5044bbf",
-      "deepgemm/deep_gemm/include/deep_gemm/simd/mega_gate.hpp": "3875e7bc11f47e07ee8e4fa21f6a566a84201920bc61c84ce302eec37cd03064"
+      "deepgemm/deep_gemm/include/deep_gemm/simd/mega_gate.hpp": "3875e7bc11f47e07ee8e4fa21f6a566a84201920bc61c84ce302eec37cd03064",
+      "pod/LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "pod/csrc/apis/mega_moe.hpp": "e6da5ff68cffa5f24676872bcd9cdeada7c9206fc9a75be21182ffaf6c296b15",
+      "pod/csrc/jit_kernels/mega_moe.hpp": "a57f56d1df5cc727a1a07d0b5e398f891d4a29252f23441ba1a4837fc5dcc6f1",
+      "pod/deep_gemm/include/deep_gemm/ascend.hpp": "33e5e8727263ed080693be06365e2e72364c8fac6c594728e56e2e4978ce2b07",
+      "pod/deep_gemm/include/deep_gemm/ascend/copy.hpp": "bc5f91930c0a6a01d1382c63e7aba0592381a7c310155a39545f5225b63a4eb1",
+      "pod/deep_gemm/include/deep_gemm/ascend/sync.hpp": "4076d98cd1f406950c3185cf6a6ce24647b449aa1ed687b0747458e533604c86",
+      "pod/deep_gemm/include/deep_gemm/ascend/tile_ptr.hpp": "c161d41dc84356c24f9aad2da77f826d2833245255025389ebf59d2d7a039a4f",
+      "pod/deep_gemm/include/deep_gemm/comm/combine_qp_layout.hpp": "1337d9093f1eb7dafa9a1705902a3e18a48ff60627c89aae2db6c982cc182bf0",
+      "pod/deep_gemm/include/deep_gemm/comm/mega_moe.hpp": "c7f25573beeacf01b488b4b34ab32036d958137d307ab8f37f1a1a6d8dd859aa",
+      "pod/deep_gemm/include/deep_gemm/comm/urma.hpp": "c96a1e46ac6e81d3b9b7c168c31e635b1b2ac43817392e9ede0ccc313d17b2d7",
+      "pod/deep_gemm/include/deep_gemm/common.hpp": "f8b0597bb328a3fd6d2c37d5c0d55716c485adb1d994bf115144950efc3c2eae",
+      "pod/deep_gemm/include/deep_gemm/dispatch_pair.hpp": "383ad3f097368de0424b9a806839667ef4662b8389494f113bbfc98c389bbf92",
+      "pod/deep_gemm/include/deep_gemm/layout/mega_moe.hpp": "b53ee9ca7608cea01e06ecd1b5902e0438a92be3b04cc4bd74cbbcde843ed224",
+      "pod/deep_gemm/include/deep_gemm/layout/sym_buffer.hpp": "7760df3089acd723bf37950e61ac9e53957f8923745e28a89cfdbc5c4142de22",
+      "pod/deep_gemm/include/deep_gemm/mega_moe.hpp": "ec50224fcbb121ace74c920563e2ad9ebf904df6fcd03fcb4ebedd6a3ca2667f",
+      "pod/deep_gemm/include/deep_gemm/mega_moe_timer.hpp": "58ff7cfd33f45315f893408adafad2414970bd6ee1bdc5124fe6cf519ab60485",
+      "pod/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp": "313a70483b09a68f79cfb7c1b519cb30708393cf21ef3d4a845a71a58de8ba29",
+      "pod/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp": "6ccf9995432d2721a24179b9f4d4bdf21d64095a762548de8fb098af6103e4f7",
+      "pod/deep_gemm/include/deep_gemm/simd/mega_moe.hpp": "e1ea5441c85784434dd4ef7ea0ed567b95417b17d73242aeaaf2641806223990",
+      "pod/deep_gemm/mega/inference.py": "9b2694651e5e9307d8783f8616f10401aa487c52ba18ca3029c7f40794c1c0c4",
+      "pod/docs/megamoe-pod-inference.md": "88c568ffa756fd1a8d74785b707df7037ebb99bd0a18915a4a494d599bd71d34",
+      "pod/setup.py": "541be052afb42756295aee789a758916f13137f7d186f002da315f958943e175",
+      "pod/tests/flash_megamoe/native_reference.py": "90a39b064de5e1698021d843c3fef4b57d371216d46643bd630dbac84a89377f",
+      "pod/tests/mxfp4_reference.py": "d5a5c6d0d1f1287753eb55b9a282a1ecf6abade94584fb5859bb4fc04632b974",
+      "pod/tests/test_combine_return_ep8.py": "058f847bf2744e3a863a9e65ad924d47d5ca2e0d9597575e3f7950e5135bdb2b",
+      "pod/tests/test_mega_moe.py": "1ec8e804b664d526d0a751e2fd48f439b94300782190ef08172a5d783d2cdf1d",
+      "pod/scripts/pod_package.py": "affba7070525b8d8ce36d6021a63946b853ecdfb2e84210a960c40efe5f6bd0a"
     }
   }
 }

@@ -17,6 +17,7 @@ else:
     import upstream
 
 sys.path.insert(0, str(upstream.HERE.parent))
+from mega.pod import expert_inputs, native_weights
 from mega.quant import quantize_rows  # noqa: E402
 from mega.v41 import build_layer_plan, gate_top6, shifted_mhc
 from tools.mega_route_replay import replay  # noqa: E402
@@ -48,6 +49,73 @@ def extract(files, path, names, namespace):
     if [node.name for node in nodes] != names:
         raise ValueError("re-audit upstream definitions")
     exec(compile(ast.Module(body=nodes, type_ignores=[]), path, "exec"), namespace)
+
+
+def pod_checks(files):
+    env = dict(torch=torch, BLOCK_N=256)
+    extract(files, "deepgemm/tests/generators.py", ["ceil_to_ue8m0"], env)
+    extract(
+        files,
+        "pod/tests/test_mega_mhc.py",
+        ["make_inputs", "quantize_fp8", "quantize_mxfp4", "_sinkhorn_reference", "mhc_reference"],
+        env,
+    )
+    extract(
+        files,
+        "pod/deep_gemm/mega/inference.py",
+        [
+            "_transform_weight_nz",
+            "_interleave_weights",
+            "_reshape_weights",
+            "_scale_fp4_weight_sf",
+            "transform_weights_for_mega_moe",
+        ],
+        env,
+    )
+    inputs, _ = env["make_inputs"](64, 5120, 2026, device="cpu")
+    ref = env["mhc_reference"](**inputs, sf_layout="row")
+    y = shifted_mhc(**inputs, sf_layout="row")["y_bf16"]
+    assert torch.equal(y, ref["y_bf16"])
+    packed = expert_inputs(y)
+    for name in packed:
+        expected = ref[name.replace("_routed", "")]
+        assert torch.equal(packed[name].view(torch.uint8), expected.view(torch.uint8)), name
+    # Tie-to-even, saturation, zero groups, scale boundary and sign ordering.
+    y[0] = 0
+    y[1, :12] = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5, -6, 7.25, -0.0, 0.5, -1])
+    y[2, :32] = 7.28125
+    out = expert_inputs(y)
+    a4, sf = env["quantize_mxfp4"](y)
+    assert torch.equal(out["y_fp4"], a4) and torch.equal(out["y_routed_sf"], sf)
+    assert not torch.equal(sf, out["y_fp8_routed_sf"])
+    assert not torch.equal(a4, env["quantize_mxfp4"](y, 6.0)[0])
+    yield "pod_b64_mhc_bf16_fp8_fp4_edges"
+    rng = torch.Generator().manual_seed(74)
+    for shared in (False, True):
+
+        def raw(n, k, shared=shared):
+            dims = () if shared else (1,)
+            data = torch.randint(
+                0, 255, (*dims, n, k if shared else k // 2), dtype=torch.uint8, generator=rng
+            )
+            sf = torch.randint(100, 133, (*dims, n, k // 32), dtype=torch.uint8, generator=rng)
+            return data.view(torch.float8_e4m3fn if shared else torch.int8), sf.view(torch.int16)
+
+        inputs = raw(4608, 5120), raw(5120, 2304)
+        actual = native_weights(*inputs, shared=shared)
+        transform = env["transform_weights_for_mega_moe"]
+        native, control = transform(*inputs, input_dtype=torch.int8), transform(*inputs)
+        for (w, scale), (expected, sf), (old, biased) in zip(actual, native, control, strict=True):
+            assert torch.equal(w.view(torch.uint8), expected.view(torch.uint8))
+            assert torch.equal(scale, sf)
+            if shared:
+                assert torch.equal(old.view(torch.uint8), w.view(torch.uint8)) and torch.equal(
+                    scale, biased
+                )
+            else:
+                assert not torch.equal(old, w)
+                assert torch.equal(scale.view(torch.uint8) + 6, biased.view(torch.uint8))
+        yield "pod_shared_fp8_nz" if shared else "pod_routed_w4a4_nz_vs_a8"
 
 
 def run(files):
@@ -146,6 +214,7 @@ def run(files):
         actual = quantize_rows(x.reshape(-1, 512), width)
         torch.testing.assert_close(actual, expected.view(torch.uint8).reshape_as(actual), rtol=0, atol=0)
         results.append(f"flashmla_{width}")
+    results.extend(pod_checks(files))
     return dict(scope="cpu-only", commits=upstream.PINS, passed=results)
 
 

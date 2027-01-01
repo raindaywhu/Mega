@@ -153,7 +153,7 @@ def main():
     if args.action == "heads":
         for key, pin in LOCK["repos"].items():
             head = subprocess.check_output(
-                ["git", "ls-remote", pin["url"], "HEAD"], text=True, timeout=90
+                ["git", "ls-remote", pin["url"], pin.get("ref", "HEAD")], text=True, timeout=90
             ).split()[0]
             print(key, head, "pinned" if head == pin["commit"] else "changed from " + pin["commit"])
         return

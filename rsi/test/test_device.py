@@ -137,13 +137,15 @@ def test_locked_extraction_and_layout(package, tmp_path):
     device.stage(package, out, False)
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["pins"] == upstream.PINS
-    assert sum(i["adapted"] for i in manifest["entries"].values()) == 9
+    assert (
+        sum(i["adapted"] for i in manifest["entries"].values() if not i["source"].startswith("pod/")) == 9
+    )
     for path, entry in manifest["entries"].items():
         text = (out / path).read_text()
         assert entry["original"] == upstream.HASHES[entry["source"]]
         assert upstream.digest(text) == entry["output"]
         assert "__global__" not in text and "<<<" not in text
-    assert len(list(out.glob("*_probe.asc"))) == 6
+    assert len(list(out.glob("*_probe.asc"))) == 7
     (out / "manifest.json").write_text("{}")
     with pytest.raises(ValueError, match="stale"):
         device.stage(package, out, False)

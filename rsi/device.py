@@ -37,7 +37,7 @@ def once(text, needle, replacement):
     return text.replace(needle, replacement)
 
 
-def dg_stage(src, name, arg):
+def dg_stage(src, name, arg, repo="deepgemm"):
     # Keep upstream internal returns inside the new device function. Never
     # substitute these statements directly into the layer loop.
     prefix = "__global__ __mix__(1, 2) void " + name + "("
@@ -53,7 +53,35 @@ def dg_stage(src, name, arg):
         src = src.replace("deep_gemm::experimental", "deep_gemm::mega_wo")
     if any(key in src for key in ("__global__", "get_replicated_args<", "asc_init();", "<<<")):
         raise ValueError("residual launcher in " + name)
-    return "// Local stage experiment. Modified from DeepGEMM-Ascend " + PINS["deepgemm"] + ".\n" + src
+    return "// Local stage experiment. Modified from DeepGEMM-Ascend " + PINS[repo] + ".\n" + src
+
+
+POD_STAGES = {"mega_mhc.hpp": "mega_mhc_dual_stage", "mega_moe.hpp": "mega_moe_a4_stage"}
+
+
+def pod_header(src, name):
+    # The upstream package build renames includes and C++ namespaces. Isolate
+    # the JIT switches as well so A8 and A4 can coexist in one translation unit.
+    if name in POD_STAGES:
+        entry, arg = SPECS[name]
+        src = dg_stage(src, entry, arg, "pod")
+        src = once(src, entry + "_stage(", POD_STAGES[name] + "(")
+    src = re.sub(r"\bdeep_gemm\b", "deep_gemm_pod", src)
+    src = re.sub(r"\bDEEP_GEMM_(NATIVE_A4|COMBINE_URMA|PACKED_COMBINE)\b", r"MEGA_POD_\1", src)
+    if name == "mega_moe.hpp":
+        # Match the non-LL native branch of the pinned JIT including MTE combine.
+        src = once(
+            src,
+            "#ifndef MEGA_POD_NATIVE_A4\n#define MEGA_POD_NATIVE_A4 0\n#endif",
+            """
+#if defined(MEGA_POD_NATIVE_A4) || defined(MEGA_POD_COMBINE_URMA) || defined(MEGA_POD_PACKED_COMBINE)
+#error "POD A4 mode must be selected by the stage header"
+#endif
+#define MEGA_POD_NATIVE_A4 1
+#define MEGA_POD_COMBINE_URMA 0
+#define MEGA_POD_PACKED_COMBINE 0""",
+        )
+    return src
 
 
 EXTRA = {
@@ -147,6 +175,19 @@ def generate(bank):
         text = add("include/deep_gemm/" + name, "deepgemm/" + DG_ROOT + name, convert)
         todo.update(set(re.findall(r'^\s*#include [<"]deep_gemm/([^>"]+)[>"]', text, re.M)) - seen)
 
+    todo = set(POD_STAGES)
+    seen = set()
+    while todo:
+        name = min(todo)
+        todo.remove(name)
+        seen.add(name)
+        text = add(
+            "include/deep_gemm_pod/" + name,
+            "pod/" + DG_ROOT + name,
+            lambda src, name=name: pod_header(src, name),
+        )
+        todo.update(set(re.findall(r'^\s*#include [<"]deep_gemm_pod/([^>"]+)[>"]', text, re.M)) - seen)
+
     for suffix in ("common", "quant_fp4_g16", "quant_fp8"):
         name = "kv_compress_epilog_v2_" + suffix + ".h"
         add("vllm_vf/" + name, "vllm/" + KV_ROOT + name)
@@ -160,6 +201,11 @@ def generate(bank):
         add("flash/" + path, "flashmla/" + path, flash_stage if path.endswith("/kernel_body.h") else None)
     for name in sorted(PINS):
         add(f"licenses/{name}/LICENSE", f"{name}/LICENSE")
+    manifest["pod_headers"] = {
+        source.removeprefix("pod/deep_gemm/"): upstream.digest(contents)
+        for source, contents in bank.items()
+        if source.startswith("pod/" + DG_ROOT) or source == "pod/deep_gemm/mega/inference.py"
+    }
     out["manifest.json"] = json.dumps(manifest, indent=2, sort_keys=True)
     return out
 
@@ -181,8 +227,27 @@ HOST = r"""
 #include <deep_gemm/layout/mega_mhc.hpp>
 #include <deep_gemm/layout/mega_gate.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#include "target40/pod_layout.hpp"
+#include <cassert>
 using namespace deep_gemm;
 int main() {
+    using namespace mega::v41;
+    static constexpr uintptr_t base = 0x10000000;
+    deep_gemm_pod::layout::mega_mhc::NormArgs norm{0, {0}, {0}, 0, 0, {0}, {0}, {0}, {0}, 0, {0}, 0};
+    deep_gemm::mega_gate::layout::KernelArgs<uint16_t> gate{};
+    bind_pod_b64(norm, gate, {base, 7, nullptr}, 0x20000000);
+    assert(norm.y_bf16.addr == gate.gm_a.addr && gate.shape_m == 64 && gate.gate.ep_rank == 7);
+    assert(norm.y_fp4.addr == base + pod64.x_A4.offset && norm.y_fp4.stride_outer == 2560);
+    assert(norm.y_fp8.addr == base + pod64.input.acts.data.offset && norm.y_fp8.stride_outer == 5120);
+    assert(norm.y_fp8_sf.addr == base + pod64.input.acts.sf.offset && norm.y_fp8_sf_stride == 80);
+    assert(norm.y_sf.addr == base + pod64.x_A4_sf.offset && norm.y_sf_stride == 80);
+    assert(norm.y_fp8_sf.addr != norm.y_sf.addr);
+    assert(reinterpret_cast<uintptr_t>(gate.gate.topk_idx) == base + pod64.input.topk_idx.offset);
+    assert(reinterpret_cast<uintptr_t>(gate.gate.topk_weights) == base + pod64.input.topk_weights.offset);
+    std::printf("pod64_bytes=%llu routed_strides=%u/%u sf_pairs=%u/%u\n",
+        (unsigned long long)pod64.num_aligned_bytes, pod64.routed.l1_acts.data_row_stride,
+        pod64.routed.l2_acts.data_row_stride, pod64.routed.l1_acts.sf_row_stride,
+        pod64.routed.l2_acts.sf_row_stride);
     using namespace layout::mega_mhc;
     constexpr MegaHCWorkspaceLayout<kNumHCOutputs,kNumKSplits> hc(64);
     static_assert(hc.num_bytes == 53248);
@@ -256,6 +321,19 @@ __global__ __mix__(1,2) void mega_gate_probe(mega::v41::Gate a) {
     mega::v41::gate_b64<true>(a);
 }
 """,
+    "pod_a4_probe.asc": r"""
+#include "target40/hc.hpp"
+#include "target40/ep8_w4a8.hpp"
+#include "target40/ep8_w4a4.hpp"
+using namespace mega::v41;
+// Compile-only entry points. Never run these as a multi-launch layer.
+__global__ __mix__(1,2) void mega_dual_probe(PodHC h, Gate gate, pod::layout::SymBuffer s, uintptr_t bf) {
+    asc_init();
+    bind_pod_b64(h.norm_args, gate, s, bf);
+    hc_expert_b64(h);
+}
+#include "pod_ep8.asc"
+""",
     "ep8_control_probe.asc": r"""
 #include "target40/ep8_w4a8.hpp"
 using namespace mega::v41;
@@ -298,6 +376,8 @@ def stage(pkg, output, host_check):
                     "-std=c++20",
                     "-I",
                     str(output / "include"),
+                    "-I",
+                    str(upstream.HERE.parent / "csrc"),
                     str(output / "layout_probe.cpp"),
                     "-o",
                     str(exe),
@@ -318,7 +398,8 @@ CALLS = {
     "hc": ("mega_mhc_kernel_stage",),
     "gate": ("mega_gate_impl_stage",),
     "sparse_score": ("paged_sparse_mqa_logits_impl_stage", "paged_sparse_mqa_prefetch_kv"),
-    "ep": ("mega_moe_impl_stage",),
+    "hc_a4": ("mega_mhc_dual_stage",),
+    "ep": ("mega_moe_a4_stage",),
 }
 PORTS = "mega/target40/ports.json"
 
@@ -358,6 +439,17 @@ def audit_calls(files, gate):
                     sites.append(
                         dict(path=path, symbol=symbol, line=text.count("\n", 0, match.start()) + 1)
                     )
+        # Both adaptations share one header. Including it to get the HC
+        # producer alone must not qualify as dispatch/combine coverage.
+        if key in ("ep", "hc_a4") and sites:
+            wrapper = "ep8_w4a4" if key == "ep" else "hc_expert_b64"
+            adapter = "csrc/target40/ep8_w4a4.hpp"
+            if all(site["path"] == adapter for site in sites) and not any(
+                re.search(r"\b" + wrapper + r"\s*(?:<[^;{}]*?>\s*)?\(", text)
+                for path, text in code.items()
+                if path != adapter
+            ):
+                sites.clear()
         port = overrides.get(key)
         if port is not None:
             required = ("reason", "source", "file", "symbol", "differential")
@@ -383,10 +475,11 @@ def main():
     parser.add_argument("--out", type=Path, default=upstream.HERE.parent / ROOT)
     parser.add_argument("--host-check", action="store_true")
     parser.add_argument("--build", action="store_true", help="compile the target40 library with Bisheng")
+    parser.add_argument("--build-pod", action="store_true", help="compile the standalone EP8 diagnostic")
     args = parser.parse_args()
     pkg = package(upstream.read_bundle(args.upstream))
     stage(pkg, args.out, args.host_check)
-    if args.build:
+    if args.build or args.build_pod:
         if __package__:
             from . import remote
         else:
@@ -394,11 +487,12 @@ def main():
         root = os.getenv("ASCEND_HOME_PATH") or os.getenv("ASCEND_TOOLKIT_HOME")
         if not root or args.out.resolve() != upstream.HERE.parent / ROOT:
             parser.error("--build needs CANN and the default output path")
-        args_cce = remote.build_args(Path(root), "csrc/target40.asc", "build/target40.tmp.so", reuse=True)
-        sp.run(args_cce, cwd=upstream.HERE.parent, check=True)
-        os.replace(
-            upstream.HERE.parent / "build/target40.tmp.so", upstream.HERE.parent / "build/target40.so"
-        )
+        for enabled, name in ((args.build, "target40"), (args.build_pod, "pod_ep8")):
+            if enabled:
+                tmp = f"build/{name}.tmp.so"
+                command = remote.build_args(Path(root), f"csrc/{name}.asc", tmp, reuse=True)
+                sp.run(command, cwd=upstream.HERE.parent, check=True)
+                os.replace(upstream.HERE.parent / tmp, upstream.HERE.parent / f"build/{name}.so")
     print("Device tree", args.out, pkg["sha"], "No device execution.")
 
 

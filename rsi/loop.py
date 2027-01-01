@@ -629,7 +629,7 @@ def run(a, m):
                 if not s.get("preflight") or not path.is_file():
                     s["pending"] = {"gate": "preflight", "sha": s["device_sha"], "round": s["round"]}
                     save("BUILDING_DEVICE_STAGES")
-                    report = remote(a, m, "preflight", a.device, timeout=1950)
+                    report = remote(a, m, "preflight", a.device, timeout=240 * (len(stages.PROBES) + 2))
                     write(path, report)
                     s["pending"] = None
                     if report["status"] in BLOCK:
@@ -921,7 +921,7 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run-reuse-v4")
+    parser.add_argument("--state", type=Path, default=HERE / "run-pod-v5")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
     parser.add_argument(
         "--upstream", type=Path, default=upstream.DEFAULT, help="verified upstream.py sync cache"

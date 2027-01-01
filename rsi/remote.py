@@ -117,7 +117,31 @@ def unpack_device(d, package):
         dest.chmod(0o444)
 
 
-def inventory():
+def pod_comparison(dist, manifest):
+    # Compare original files shipped by the wheel, never the locally edited
+    # device stages. This cannot authenticate the native extension or its flags.
+    expected = manifest.get("pod_headers", {})
+    results = {}
+    paths = {str(f): f for f in (dist.files or [])}
+    for rel, sha in expected.items():
+        key = "deep_gemm_pod/" + rel
+        if key not in paths:
+            results[rel] = "missing"
+            continue
+        try:
+            actual = hashlib.sha256(Path(dist.locate_file(paths[key])).read_bytes()).hexdigest()
+            results[rel] = "match" if actual == sha else actual
+        except OSError:
+            results[rel] = "unreadable"
+    return dict(
+        commit=manifest["pins"]["pod"],
+        matched=sum(v == "match" for v in results.values()),
+        total=len(expected),
+        differences={k: v for k, v in results.items() if v != "match"},
+    )
+
+
+def inventory(manifest=None):
     packages = {}
     for dist in importlib.metadata.distributions():
         name = (dist.metadata.get("Name") or "").lower().replace("_", "-")
@@ -130,6 +154,8 @@ def inventory():
                 header_count=len(headers),
                 moe_headers=[h for h in headers if "moe" in h.lower()][:12],
             )
+            if name == "deep-gemm-pod" and manifest:
+                packages[name]["sources"] = pod_comparison(dist, manifest)
     return packages
 
 
@@ -150,7 +176,9 @@ def edge_check(d, device):
 
 def preflight(req, d, root, stack):
     reports = {}
-    report = dict(packages=inventory(), builds=reports, model_verified=False, trace_verified=False)
+    path = d / "build/reuse/manifest.json"
+    packages = inventory(json.loads(path.read_text())) if path.is_file() else inventory()
+    report = dict(packages=packages, builds=reports, model_verified=False, trace_verified=False)
     # Independent probes diagnose other groups even if one specialization fails.
     probe_paths = sorted((d / "build/reuse").glob("*_probe.asc"))
     for source in [p.relative_to(d).as_posix() for p in probe_paths] + ["csrc/target40.asc"]:
@@ -326,6 +354,7 @@ def execute(req):
                 "docs/MEGAKERNEL_REVIEW.md",
                 "docs/UPSTREAM_REUSE.md",
                 "docs/DEVICE_REUSE.md",
+                "docs/POD_A4W4.md",
             )
             .decode()
             .splitlines()

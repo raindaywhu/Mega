@@ -8,11 +8,11 @@
 
 ## 上游实现与复核
 
-读 docs/DEVICE_REUSE.md、device-preflight.json、docs/UPSTREAM_REUSE.md 和本轮 upstream/INDEX.md。针对 focus 组追踪调用条件、API、JIT、布局、调度、核内同步和原测试。只迁移当前关卡需要的功能，保留许可要求和来源。记录哪一段复用了原有 tile、哪些同步及访存需要重写、哪些精度边界保持不变。必须能指出独立对照与可检错的反例。核对上游测试是否仅模拟了后端，实际设备路径必须另验。远端只有 Mega、候选和已装环境，不能依赖子会话的 upstream/ 目录。
+读 docs/POD_A4W4.md、docs/DEVICE_REUSE.md、device-preflight.json、docs/UPSTREAM_REUSE.md 和本轮 upstream/INDEX.md。针对 focus 组追踪调用条件、API、JIT、布局、调度、核内同步和原测试。只迁移当前关卡需要的功能，保留许可要求和来源。记录哪一段复用了原有 tile、哪些同步及访存需要重写、哪些精度边界保持不变。必须能指出独立对照与可检错的反例。核对上游测试是否仅模拟了后端，实际设备路径必须另验。远端只有 Mega、候选和已装环境，不能依赖子会话的 upstream/ 目录。
 
 
 ## 直接调用协议
 
 - build/reuse 是当前轮可编译的已验证头文件，先查 manifest.json，按 csrc/target40/ 的适配器真实调用。构建已提供 -Icsrc、DeepGEMM、FlashMLA、kerutils 和 vllm_vf 的包含目录。只能修改允许的 Mega 适配文件，不要改生成目录。诊断保留 mega_flash_wo_b64 和 mega/check_reuse.py 所需的 20 指针 ABI。
 - 任务表 reuse 数组按关累加。仅 include 不构成调用。不得在测试、死分支、诊断专用路径中伪造生产使用。确有布局、设备 ABI 或精度冲突，按 docs/DEVICE_REUSE.md 在 mega/target40/ports.json 记录键名及 reason、source、file、symbol、differential，必须有真实代码和能失败的独立对照。生产与诊断均需运行真实计算。审核者沿调用链核实结果确实被消费。
-- 先修编译和同步再优化。一个阶段独占原网格。不要把 32 组 MegaMoE 直接裁成子网格。A4W4 的 deep_gemm_pod 依赖可通过预检查看头文件清单，设备源码不可得时保留复用协议并补 A4 路径。W4A8 仅作控制。
+- 先修编译和同步再优化。一个阶段独占原网格。不要把 32 组 MegaMoE 直接裁成子网格。POD 的原生 A4 入口已生成。使用 bind_pod_b64、hc_expert_b64、gate_b64 与 ep8_w4a4。先核对 preflight 的头文件差异，分别验证原始权重 NZ、+6 失效反例、两路 scale、窗口回收和重新进入。独立入口仅用于诊断。W4A8 仅作控制。
