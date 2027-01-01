@@ -148,8 +148,7 @@ __aicore__ inline float packed_bf2f(uint16_t b) {
     x.u = static_cast<uint32_t>(b) << 16;
     return x.f;
 }
-__simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ float* sp,
-                                           __ubuf__ bfloat16_t* d) {
+__simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ bfloat16_t* d) {
     uint32_t n8 = 256, n32 = 64, n16 = 128;
     vector_bool m8 = asc_update_mask_b8(n8);
     vector_bool m32 = asc_update_mask_b32(n32);
@@ -159,17 +158,23 @@ __simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ fl
     asc_duplicate_scalar(one, static_cast<int16_t>(1), m16);
     asc_duplicate_scalar(zero, static_cast<int16_t>(0), m16);
     vector_bool even = asc_eq(asc_and(idx, one, m16), zero, m16);
-    vector_int32_t i32 = asc_arange(static_cast<int32_t>(0)), c16, c32, c48;
-    asc_duplicate_scalar(c16, 16, m32);
-    asc_duplicate_scalar(c32, 32, m32);
-    asc_duplicate_scalar(c48, 48, m32);
-    vector_bool lt16 = asc_lt(i32, c16, m32);
-    vector_bool lt32 = asc_lt(i32, c32, m32);
-    vector_bool lt48 = asc_lt(i32, c48, m32);
+    vector_int16_t base16 = asc_shiftright_scalar(idx, static_cast<int16_t>(5), m16);
+    vector_int16_t t4 = asc_add_scalar(base16, static_cast<int16_t>(4), m16);
+    vector_int16_t t8 = asc_add_scalar(base16, static_cast<int16_t>(8), m16);
+    vector_int16_t t12 = asc_add_scalar(base16, static_cast<int16_t>(12), m16);
+    vector_uint32_t ix0 = asc_int162uint32(base16, m16, ASC_POSITION_EVEN);
+    vector_uint32_t ix4 = asc_int162uint32(t4, m16, ASC_POSITION_EVEN);
+    vector_uint32_t ix8 = asc_int162uint32(t8, m16, ASC_POSITION_EVEN);
+    vector_uint32_t ix12 = asc_int162uint32(t12, m16, ASC_POSITION_EVEN);
     for (unsigned r = 0; r < 64; ++r) {
       __ubuf__ fp8_e4m3fn_t* pr = p + r * 544u;
       __ubuf__ bfloat16_t* dr = d + r * 512u;
       auto* raw = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(pr) + 512u);
+      vector_bfloat16_t sv = asc_loadalign(raw);
+      vector_float se = asc_bfloat162float(sv, m16, ASC_POSITION_EVEN);
+      vector_float so = asc_bfloat162float(sv, m16, ASC_POSITION_ODD);
+      vector_float scal, shi;
+      asc_intlv(scal, shi, se, so);
       for (unsigned c = 0; c < 2; ++c) {
         vector_fp8_e4m3fn_t x = asc_loadalign(pr + c * 256);
         vector_float q0 = asc_e4m32float(x, m8, ASC_DISPERSE_FIRST_QUARTER);
@@ -179,19 +184,14 @@ __simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ fl
         vector_float a0, a1, b0, b1;
         asc_intlv(a0, a1, q0, q2);
         asc_intlv(b0, b1, q1, q3);
-        unsigned gb = c * 8u;
-        vector_float s0 = asc_select(
-            asc_select(asc_bfloat162float(asc_loadalign_brc_elem(raw + gb), m16, ASC_POSITION_EVEN),
-                       asc_bfloat162float(asc_loadalign_brc_elem(raw + gb + 1), m16, ASC_POSITION_EVEN), lt16),
-            asc_select(asc_bfloat162float(asc_loadalign_brc_elem(raw + gb + 2), m16, ASC_POSITION_EVEN),
-                       asc_bfloat162float(asc_loadalign_brc_elem(raw + gb + 3), m16, ASC_POSITION_EVEN), lt48),
-            lt32);
-        vector_float s1 = asc_select(
-            asc_select(asc_bfloat162float(asc_loadalign_brc_elem(raw + gb + 4), m16, ASC_POSITION_EVEN),
-                       asc_bfloat162float(asc_loadalign_brc_elem(raw + gb + 5), m16, ASC_POSITION_EVEN), lt16),
-            asc_select(asc_bfloat162float(asc_loadalign_brc_elem(raw + gb + 6), m16, ASC_POSITION_EVEN),
-                       asc_bfloat162float(asc_loadalign_brc_elem(raw + gb + 7), m16, ASC_POSITION_EVEN), lt48),
-            lt32);
+        vector_float s0, s1;
+        if (c == 0) {
+            s0 = asc_gather(scal, ix0);
+            s1 = asc_gather(scal, ix4);
+        } else {
+            s0 = asc_gather(scal, ix8);
+            s1 = asc_gather(scal, ix12);
+        }
         a0 = asc_mul(a0, s0, m32);
         b0 = asc_mul(b0, s0, m32);
         a1 = asc_mul(a1, s1, m32);
@@ -205,8 +205,7 @@ __simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ fl
       }
     }
 }
-__simd_vf__ inline void decode_fp4_rows_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ float* sp,
-                                           __ubuf__ bfloat16_t* d) {
+__simd_vf__ inline void decode_fp4_rows_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ bfloat16_t* d) {
     uint32_t n8 = 256, n16 = 128, n32 = 64;
     vector_bool m8 = asc_update_mask_b8(n8);
     vector_bool m16 = asc_update_mask_b16(n16);
@@ -256,52 +255,8 @@ __simd_vf__ inline void decode_fp4_rows_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ fl
     }
 }
 
-__simd_vf__ inline void expand_fp8_scales_vf(__ubuf__ uint8_t* p, __ubuf__ float* sp) {
-    uint32_t n16 = 128, n32 = 64;
-    vector_bool m16 = asc_update_mask_b16(n16);
-    vector_bool m32 = asc_update_mask_b32(n32);
-    vector_int32_t idx = asc_arange(static_cast<int32_t>(0)), c16, c32, c48;
-    asc_duplicate_scalar(c16, 16, m32);
-    asc_duplicate_scalar(c32, 32, m32);
-    asc_duplicate_scalar(c48, 48, m32);
-    vector_bool lt16 = asc_lt(idx, c16, m32);
-    vector_bool lt32 = asc_lt(idx, c32, m32);
-    vector_bool lt48 = asc_lt(idx, c48, m32);
-    for (unsigned r = 0; r < 64; ++r) {
-        auto* raw = reinterpret_cast<__ubuf__ bfloat16_t*>(p + r * 544u + 512u);
-        for (unsigned c = 0; c < 2; ++c) {
-            for (unsigned q = 0; q < 2; ++q) {
-                unsigned g = c * 8 + q * 4;
-                vector_float b0 = asc_bfloat162float(asc_loadalign_brc_elem(raw + g), m16, ASC_POSITION_EVEN);
-                vector_float b1 = asc_bfloat162float(asc_loadalign_brc_elem(raw + g + 1), m16, ASC_POSITION_EVEN);
-                vector_float b2 = asc_bfloat162float(asc_loadalign_brc_elem(raw + g + 2), m16, ASC_POSITION_EVEN);
-                vector_float b3 = asc_bfloat162float(asc_loadalign_brc_elem(raw + g + 3), m16, ASC_POSITION_EVEN);
-                vector_float lo = asc_select(b0, b1, lt16);
-                vector_float hi = asc_select(b2, b3, lt48);
-                vector_float s = asc_select(lo, hi, lt32);
-                asc_storealign(sp + r * 256u + c * 128u + q * 64u, s, m32);
-            }
-        }
-    }
-}
-__simd_vf__ inline void expand_fp4_scales_vf(__ubuf__ uint8_t* p, __ubuf__ float* sp) {
-    uint32_t n16 = 128, n32 = 64;
-    vector_bool m16 = asc_update_mask_b16(n16);
-    vector_bool m32 = asc_update_mask_b32(n32);
-    for (unsigned r = 0; r < 64; ++r) {
-        auto* raw = reinterpret_cast<__ubuf__ bfloat16_t*>(p + r * 320u + 256u);
-        vector_bfloat16_t v = asc_loadalign(raw);
-        vector_float e = asc_bfloat162float(v, m16, ASC_POSITION_EVEN);
-        vector_float o = asc_bfloat162float(v, m16, ASC_POSITION_ODD);
-        vector_float seq, tmp0, s, tmp1;
-        asc_intlv(seq, tmp0, e, o);
-        asc_intlv(s, tmp1, seq, seq);
-        asc_storealign(sp + r * 64u, s, m32);
-    }
-}
-
-// Packed MXFP cache staging: ids -> packed-row gather -> SIMD decode -> NZ
-// panel in UB -> one 2 KiB-burst write per 64-row half into the L1 ring slot.
+// Packed MXFP cache staging: ids -> packed-row gather -> SIMD decode ->
+// 32 strided MTE3 panel writes per 64-row half into the L1 ring slot.
 // Sequential halves reuse one 64-row row-major buffer; UB fits all regions.
 template<unsigned Depth>
 __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* window,
@@ -309,11 +264,10 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
                                           unsigned cmp_rows, unsigned win_rows, unsigned count,
                                           unsigned cmp_width, unsigned win_width) {
     constexpr unsigned Half = N / 2;
-    constexpr unsigned Packed = 0, Scales = 34816, Rows = 100352, Nz = 165888;
+    constexpr unsigned Packed = 0, Rows = 100352;
     constexpr unsigned IdTiles = 8, IdBase = 231424;
-    static_assert(Packed + Half * 544 <= Scales);
-    static_assert(Scales + Half * 256 * 4 <= Rows);
-    static_assert(Rows + Half * D * 2 <= Nz && Nz + Half * D * 2 <= IdBase);
+    static_assert(Packed + Half * 544 <= Rows);
+    static_assert(Rows + Half * D * 2 <= IdBase);
     static_assert(IdBase + IdTiles * N * 4 <= 253952);
     auto* ids = BUF(__ubuf__, int32_t, IdBase);
     unsigned chunk = 0;
@@ -331,9 +285,7 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
             for (unsigned h = 0; h < 2; ++h) {
                 const unsigned base = h * Half;
                 auto* packed = BUF(__ubuf__, uint8_t, Packed);
-                auto* scales = BUF(__ubuf__, float, Scales);
                 auto* rows = BUF(__ubuf__, bfloat16_t, Rows);
-                auto* nz = BUF(__ubuf__, uint8_t, Nz);
                 if (i > 0 || h > 0) asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
                 for (unsigned j = 0; j < Half; ++j) {
                     const unsigned id = static_cast<unsigned>(ids[idoff + base + j]);
@@ -344,19 +296,15 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
                 asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 if (width == 544)
-                    decode_fp8_rows_vf(reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(packed),
-                                       scales, rows);
+                    decode_fp8_rows_vf(reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(packed), rows);
                 else
-                    decode_fp4_rows_vf(reinterpret_cast<__ubuf__ fp4x2_e2m1_t*>(packed),
-                                       scales, rows);
+                    decode_fp4_rows_vf(reinterpret_cast<__ubuf__ fp4x2_e2m1_t*>(packed), rows);
                 asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID2);
-                for (unsigned b = 0; b < D / 16; ++b)
-                    asc_copy_ub2ub(nz + b * Half * 32, reinterpret_cast<__ubuf__ uint8_t*>(rows) + b * 32,
-                                   Half, 1, D / 16 - 1, 0);
                 asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
                 asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                asc_copy_ub2l1(BUF(__cbuf__, void, L1KV + buf * KV_BYTES + base * 32),
-                               BUF(__ubuf__, void, Nz), D / 16, Half, 0, N - Half);
+                for (unsigned b = 0; b < D / 16; ++b)
+                    asc_copy_ub2l1(BUF(__cbuf__, void, L1KV + buf * KV_BYTES + b * N * 32 + base * 32),
+                                   BUF(__ubuf__, void, Rows + b * 32), Half, 1, D / 16 - 1, 0);
                 asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
                 asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
             }
