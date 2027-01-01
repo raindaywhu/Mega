@@ -220,6 +220,21 @@ def test_group_reuse_and_empty_compressed():
         PagedAttention(**synthetic(1, 8, 2, 1), host_test=True, group_heads=16)
 
 
+def test_rows64_shares_kv_across_two_halves():
+    from mega import PagedAttention
+    from mega.verify import synthetic
+
+    kwargs = synthetic(2, 64, 0, 7)
+    a = PagedAttention(**kwargs, host_test=True, group_heads=8)
+    first = a.enqueue("serial").clone()
+    d = PagedAttention(**kwargs, host_test=True, group_heads=64)
+    assert a.teams == 8 * d.teams == 16
+    for plan in d.plans:
+        assert torch.equal(first, d.enqueue(plan))
+    kwargs["slots"].fill_(-1)
+    assert d.enqueue("pingpong").count_nonzero().item() == 0
+
+
 def test_repeated_streamed_wraps():
     from mega import PagedAttention
     from mega.verify import synthetic

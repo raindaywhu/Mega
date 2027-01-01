@@ -51,7 +51,7 @@ extern "C" int mega_paged(uint16_t* q, uint16_t* cmp, uint16_t* win, int32_t* sl
                           uint16_t* zero, float* out, unsigned teams, unsigned blocks, unsigned groups,
                           unsigned count, unsigned cmp_rows, unsigned win_rows, float scale, unsigned plan,
                           unsigned rows, unsigned repeat, void*) {
-    if ((rows != 8 && rows != 16 && rows != 32) || !repeat || repeat > 10000 || plan > 4 || !blocks || blocks > teams)
+    if ((rows != 8 && rows != 16 && rows != 32 && rows != 64) || !repeat || repeat > 10000 || plan > 4 || !blocks || blocks > teams)
         return 1;
     for (unsigned j = 0; j < repeat; ++j) {
         int status = run_blocks(blocks, [&] {
@@ -60,7 +60,9 @@ extern "C" int mega_paged(uint16_t* q, uint16_t* cmp, uint16_t* win, int32_t* sl
                             scale)
 #define SUBMIT(T)                                                                                            \
     do {                                                                                                     \
-        if (rows == 32) {                                                                                    \
+        if (rows == 64) {                                                                                    \
+            RUN(T, 64);                                                                                      \
+        } else if (rows == 32) {                                                                             \
             RUN(T, 32);                                                                                      \
         } else if (rows == 16) {                                                                             \
             RUN(T, 16);                                                                                      \

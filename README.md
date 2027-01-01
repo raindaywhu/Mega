@@ -4,7 +4,7 @@
 
 第一版把已选压缩 KV 和滑窗 KV 的分页取数、QK、掩码、Softmax、PV、跨块在线合并和 attention sink 放进一次 `__mix__(1,2)` 启动。每组 AIC、AIV0、AIV1 执行不同程序。离线生成器固定发射顺序和缓冲复用，设备按请求读取实际物理行号。多请求并行时，重点比较同一份 KV 服务 8 头或 16 头的代价。
 
-**状态**　已有 Ascend 设备源码、C ABI、Python 调用、主机功能检查和上板脚本。已在 Ascend950DT 上完成烟测、9 组矩阵回归与 14 组吞吐测量（见[第一轮上板反馈](docs/round1.md)）；`teams > 32` 通过 persistent team 循环分波执行。设备入口使用 BF16 KV。A5 MXFP4／MXFP8 支持离线解包回放。尚未实现设备端混合反量化、Indexer／TopK、投影、跨层执行和服务引擎注册。
+**状态**　已有 Ascend 设备源码、C ABI、Python 调用、主机功能检查和上板脚本。已在 Ascend950DT 上完成烟测、11 组矩阵回归与 14 组吞吐测量（最新一轮见[Round 5](docs/round5.md)：Rows64 两个 32 行半块共享一次 KV 搬入，64×64×512 p50 76.34 µs）；`teams > 32` 通过 persistent team 循环分波执行。设备入口使用 BF16 KV。A5 MXFP4／MXFP8 支持离线解包回放。尚未实现设备端混合反量化、Indexer／TopK、投影、跨层执行和服务引擎注册。
 
 | 入口 | 用途 |
 | --- | --- |
@@ -46,6 +46,6 @@ op = PagedAttention(q, compressed, swa, slots, sinks, scale=softmax_scale, group
 out = op.enqueue("lookahead")
 ```
 
-`group_heads` 可选 8、16 或 32；32 要求头数能被 32 整除，在 950DT 上会把每个请求的 team 数再减半（见 `docs/round3.md`）。
+`group_heads` 可选 8、16、32 或 64；32 要求头数能被 32 整除（见 `docs/round3.md`），64 要求头数能被 64 整除，由一个 team 内上下两个 32 行半块共享同一份 KV（见 `docs/round5.md`）。
 
 绑定后保持对象和缓冲区存活，在同一设备和流上原位更新输入。下一次启动会覆盖返回的 FP32 输出。默认方案只用于初始调试，生产选型需要按真实并发量和时延预算测试。页表解析位于该启动之前。所有性能表均须注明是否包含这一段开销。

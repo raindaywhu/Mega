@@ -5,16 +5,33 @@
 constexpr unsigned P_SCORE_BYTES = MAXR * N * 4;
 constexpr unsigned P_PROB_BYTES = MAXR * N * 2;
 constexpr unsigned P_STAT_BYTES = MAXR * STAT * 4;
-constexpr unsigned V_SCORE = 0;
-constexpr unsigned V_PROB = V_SCORE + 2 * P_SCORE_BYTES;
-constexpr unsigned V_MASK = V_PROB + 2 * P_PROB_BYTES;
-constexpr unsigned V_SINK = V_MASK + 1024;
-constexpr unsigned V_STATS = V_SINK + 128;
-constexpr unsigned V_RESULT = V_STATS + 2 * P_STAT_BYTES;
-constexpr unsigned V_STATE = V_RESULT + 2 * MAXR * D * 4;
 constexpr unsigned DONE_PAIR = 7, FILLED = 8, RELEASED = 11;
+constexpr unsigned DUAL_CHUNK_BYTES = MAXR * N * 4;
+constexpr unsigned L1Q1 = L1KV + 3 * KV_BYTES;
 static_assert(L1KV + 3*KV_BYTES <= 512*1024);
-static_assert(V_STATE + MAXR*(D+STAT)*4 <= 253952);
+static_assert(L1Q1 + (64/2)*D*2 <= 512*1024);
+
+// Rows=64 is two independent 32-row query halves sharing one KV tile and a
+// single AIV0. The two halves keep separate states and stream PV in 16 KiB
+// column chunks so both states fit in one UB.
+template<unsigned Rows>
+struct Layout {
+    static constexpr bool Dual = Rows == 64;
+    static constexpr unsigned G = Dual ? Rows / 2 : Rows;
+    static constexpr unsigned Score = 0;
+    static constexpr unsigned Prob = Score + 2 * P_SCORE_BYTES;
+    static constexpr unsigned ProbSlot = Dual ? 0 : P_PROB_BYTES;
+    static constexpr unsigned Mask = Prob + (Dual ? P_PROB_BYTES : 2 * P_PROB_BYTES);
+    static constexpr unsigned Sink = Mask + 1024;
+    static constexpr unsigned SinkBytes = Dual ? 2 * G * 4 : 128;
+    static constexpr unsigned Stats = Sink + SinkBytes;
+    static constexpr unsigned Result = Stats + 2 * P_STAT_BYTES;
+    static constexpr unsigned ResultBytes = Dual ? 4 * DUAL_CHUNK_BYTES : 2 * MAXR * D * 4;
+    static constexpr unsigned State = Result + ResultBytes;
+    static constexpr unsigned StateBytes = G * (D + STAT) * 4;
+    static constexpr unsigned Total = State + (Dual ? 2 : 1) * StateBytes;
+    static_assert(Total <= 253952 && State % 32 == 0 && Result % 32 == 0);
+};
 
 // Each ready or release event has exactly one producer and one consumer.
 // Keep event ids immediate even for the three-slot modulo ring.
@@ -89,22 +106,86 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
     asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
 }
 
+template<unsigned Slot, unsigned Parity>
+__aicore__ constexpr unsigned dual_prod() {
+    if constexpr (Slot == 0) return Parity ? 6 : 5;
+    else return Parity ? 9 : 8;
+}
+template<unsigned Slot, unsigned Parity>
+__aicore__ constexpr unsigned dual_ack() {
+    if constexpr (Slot == 0) return Parity ? 11 : 10;
+    else return Parity ? 13 : 12;
+}
+
+template<unsigned Slot, unsigned J, unsigned G, bool Ping>
+__aicore__ inline void pv_chunk(__cbuf__ bfloat16_t* kv, unsigned target) {
+    constexpr unsigned M = G, C_BYTES = M * N * 4;
+    auto* a = BUF(__ca__, bfloat16_t, 0);
+    auto* c = BUF(__cc__, float, (2 + 4 * Slot + J) * C_BYTES);
+    before_load<Ping>(J);
+    auto* b = BUF(__cb__, bfloat16_t, Ping ? (J % 2) * 32768 : 0);
+    asc_copy_l12l0b_transpose(b, kv, 0, J * 8, 8, 8, 8, 8);
+    FENCE(PIPE_MTE1, PIPE_M);
+    asc_mmad(c, a, b, M, N, N, asc_unit_flag_mode::ENABLE_UPDATE, false, false, true);
+    after_mmad<Ping>(J);
+    if constexpr (J >= 2) asc_sync_intra_wait(PIPE_S, dual_ack<Slot, J % 2>());
+    send_fp32<0, G>(c, target + (J % 2) * DUAL_CHUNK_BYTES, N);
+    asc_sync_intra_arrive(PIPE_FIX, dual_prod<Slot, J % 2>());
+}
+
+template<unsigned Slot, unsigned G, bool Ping>
+__aicore__ inline void pv_dual(__cbuf__ bfloat16_t* kv, unsigned target) {
+    constexpr unsigned M = G;
+    auto* p = BUF(__cbuf__, bfloat16_t, L1P + Slot * PROB_BYTES);
+    auto* a = BUF(__ca__, bfloat16_t, 0);
+    asc_sync_intra_wait(PIPE_MTE1, 3 + Slot);
+    asc_copy_l12l0a(a, p, 0, 0, M / 16, 8, M / 16, M / 16);
+    pv_chunk<Slot, 0, G, Ping>(kv, target);
+    pv_chunk<Slot, 1, G, Ping>(kv, target);
+    pv_chunk<Slot, 2, G, Ping>(kv, target);
+    pv_chunk<Slot, 3, G, Ping>(kv, target);
+    asc_sync_intra_wait(PIPE_S, dual_ack<Slot, 0>());
+    asc_sync_intra_wait(PIPE_S, dual_ack<Slot, 1>());
+}
+
 template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
 __aicore__ inline void score_tile(unsigned tile,unsigned count) {
-    if (tile>=count) return;
-    const unsigned buf = tile%Depth;
-    ring_event<false,true>(buf);
-    qk_math<0,Slot,1+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),Slot*P_SCORE_BYTES);
+    if constexpr (Rows == 64) {
+        constexpr unsigned G = Rows / 2;
+        const unsigned p = tile >> 1, active = count >> 1;
+        if (p >= active) return;
+        const unsigned buf = p % Depth;
+        if constexpr (Slot == 0) ring_event<false,true>(buf);
+        qk_math<0, Slot, 1 + Slot, G, Ping, (Slot == 0 ? 0 : L1Q1)>(
+            BUF(__cbuf__, bfloat16_t, L1KV + buf * KV_BYTES),
+            Layout<Rows>::Score + Slot * P_SCORE_BYTES);
+    } else {
+        if (tile>=count) return;
+        const unsigned buf = tile%Depth;
+        ring_event<false,true>(buf);
+        qk_math<0,Slot,1+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),Slot*P_SCORE_BYTES);
+    }
 }
 
 template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
 __aicore__ inline void value_tile(unsigned tile,unsigned count) {
-    if (tile>=count) return;
-    const unsigned buf = tile%Depth;
-    pv_math<0,Slot,3+Slot,5+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),
-                                 V_RESULT+Slot*Rows*D*4);
-    // Only grant a credit if another tile will reuse the slot.
-    if (tile+Depth<count) ring_event<true,true>(buf);
+    if constexpr (Rows == 64) {
+        constexpr unsigned G = Rows / 2;
+        const unsigned p = tile >> 1, active = count >> 1;
+        if (p >= active) return;
+        const unsigned buf = p % Depth;
+        pv_dual<Slot, G, Ping>(BUF(__cbuf__, bfloat16_t, L1KV + buf * KV_BYTES),
+                               Layout<Rows>::Result + Slot * 2 * DUAL_CHUNK_BYTES);
+        if constexpr (Slot == 1)
+            if (p + Depth < active) ring_event<true,true>(buf);
+    } else {
+        if (tile>=count) return;
+        const unsigned buf = tile%Depth;
+        pv_math<0,Slot,3+Slot,5+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),
+                                     Layout<Rows>::Result+Slot*Rows*D*4);
+        // Only grant a credit if another tile will reuse the slot.
+        if (tile+Depth<count) ring_event<true,true>(buf);
+    }
 }
 
 __simd_vf__ inline void slot_mask(__ubuf__ int32_t* ids,__ubuf__ float* valid,int32_t size) {
@@ -142,6 +223,7 @@ __simd_vf__ inline void live_vec(__ubuf__ int32_t* ids, __ubuf__ float* out, int
         live = asc_select(live, zero, asc_lt(x, end, all));
         any = asc_max(any, live, all);
     }
+    any = asc_reduce_max(any, all);
     asc_storealign(out, any, all);
 }
 
@@ -164,6 +246,63 @@ __simd_vf__ inline void finalize_empty(__ubuf__ float* state, __ubuf__ float* si
     }
 }
 
+template<bool First, bool Final, unsigned Rows>
+__simd_vf__ inline void prepare_merge(__ubuf__ float* state, __ubuf__ float* stats,
+                                      __ubuf__ float* sinks, __ubuf__ float* coeff) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL), eight = asc_create_mask_b32(PAT_VL8);
+    for (uint16_t h = 0; h < Rows; ++h) {
+        auto* old = state + Rows * D + h * STAT;
+        vector_float m = asc_loadalign_brc_elem(stats + h * STAT);
+        vector_float z = asc_loadalign_brc_elem(stats + h * STAT + 8);
+        vector_float a = asc_duplicate_scalar(0.f, all), b = asc_duplicate_scalar(1.f, all);
+        if constexpr (!First) {
+            vector_float prev = asc_loadalign_brc_elem(old);
+            vector_float high = asc_max(prev, m, all);
+            vector_float sink = asc_duplicate_scalar(FLOOR, all);
+            if constexpr (Final) {
+                sink = asc_loadalign_brc_elem(sinks + h);
+                high = asc_max(high, sink, all);
+            }
+            a = asc_exp(asc_sub(prev, high, all), all);
+            b = asc_exp(asc_sub(m, high, all), all);
+            z = asc_add(asc_mul(a, asc_loadalign_brc_elem(old + 8), all), asc_mul(b, z, all), all);
+            if constexpr (Final) {
+                z = asc_add(z, asc_exp(asc_sub(sink, high, all), all), all);
+                a = asc_div(a, z, all);
+                b = asc_div(b, z, all);
+            }
+            m = high;
+        }
+        asc_storealign(coeff + h * STAT, a, eight);
+        asc_storealign(coeff + h * STAT + 8, b, eight);
+        if constexpr (!Final) {
+            asc_storealign(old, m, eight);
+            asc_storealign(old + 8, z, eight);
+        }
+    }
+}
+
+template<bool First, bool Final, unsigned Rows, unsigned J>
+__simd_vf__ inline void merge_chunk(__ubuf__ float* state, __ubuf__ float* value,
+                                    __ubuf__ float* coeff) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    for (uint16_t h = 0; h < Rows; ++h) {
+        vector_float a, b;
+        if constexpr (!First) {
+            a = asc_loadalign_brc_elem(coeff + h * STAT);
+            b = asc_loadalign_brc_elem(coeff + h * STAT + 8);
+        }
+        for (uint16_t col = 0; col < N; col += VEC) {
+            const unsigned off_s = h * D + J * N + col;
+            const unsigned off_v = h * N + col;
+            vector_float x = asc_loadalign(value + off_v);
+            if constexpr (!First)
+                x = asc_add(asc_mul(a, asc_loadalign(state + off_s), all), asc_mul(b, x, all), all);
+            asc_storealign(state + off_s, x, all);
+        }
+    }
+}
+
 template<unsigned Rows>
 struct VectorContext {
     __gm__ int32_t* ids;
@@ -174,42 +313,84 @@ struct VectorContext {
 
     template<unsigned Slot>
     __aicore__ inline void normalize(unsigned tile,unsigned) {
-        if (tile>=active) return;
-        constexpr unsigned M = Rows < 16 ? 16 : Rows;
-        auto* idx=BUF(__ubuf__,int32_t,V_MASK+512);
-        auto* mask=BUF(__ubuf__,float,V_MASK);
-        auto* p=BUF(__ubuf__,bfloat16_t,V_PROB+Slot*P_PROB_BYTES);
-        auto* stats=BUF(__ubuf__,float,V_STATS+Slot*P_STAT_BYTES);
+        constexpr bool Dual = Rows == 64;
+        constexpr unsigned G = Dual ? Rows / 2 : Rows;
+        constexpr unsigned M = G < 16 ? 16 : G;
+        const unsigned p = Dual ? tile >> 1 : tile;
+        if (Dual ? p >= active : tile >= active) return;
+        auto* idx=BUF(__ubuf__,int32_t,Layout<Rows>::Mask+512);
+        auto* mask=BUF(__ubuf__,float,Layout<Rows>::Mask);
+        auto* prob=BUF(__ubuf__,bfloat16_t,Layout<Rows>::Prob+Slot*Layout<Rows>::ProbSlot);
+        auto* stats=BUF(__ubuf__,float,Layout<Rows>::Stats+Slot*P_STAT_BYTES);
         // Keep the id staging area live through slot_mask.
-        asc_copy_gm2ub_align(idx,ids+tile*N,N*sizeof(int32_t));
+        asc_copy_gm2ub_align(idx,ids+static_cast<uint64_t>(p)*N,N*sizeof(int32_t));
         FENCE(PIPE_MTE2,PIPE_V);
-        slot_mask(idx,mask,static_cast<int32_t>(tile==1 ? win_rows : cmp_rows));
+        slot_mask(idx,mask,static_cast<int32_t>(p==1 ? win_rows : cmp_rows));
         asc_sync_pipe(PIPE_V);
         asc_sync_intra_wait(PIPE_V,1+Slot);
-        probabilities<Rows>(BUF(__ubuf__,float,V_SCORE+Slot*P_SCORE_BYTES),mask,p,stats,scale);
+        probabilities<G>(BUF(__ubuf__,float,Layout<Rows>::Score+Slot*P_SCORE_BYTES),mask,prob,stats,scale);
         FENCE(PIPE_V,PIPE_MTE3);
-        for (unsigned h=0; h<Rows; ++h) {
-            asc_copy_ub2l1(BUF(__cbuf__,void,L1P+Slot*PROB_BYTES+h*32),p+h*N,8,1,0,M-1);
+        for (unsigned h=0; h<G; ++h) {
+            asc_copy_ub2l1(BUF(__cbuf__,void,L1P+Slot*PROB_BYTES+h*32),prob+h*N,8,1,0,M-1);
         }
         asc_sync_intra_arrive(PIPE_MTE3,3+Slot);
+        if constexpr (Dual) {
+            asc_sync_notify(PIPE_MTE3,PIPE_V,EVENT_ID0);
+            asc_sync_wait(PIPE_MTE3,PIPE_V,EVENT_ID0);
+        }
         FENCE(PIPE_V,PIPE_MTE2);
+    }
+
+    template<unsigned Slot,bool First,bool Final,unsigned G>
+    __aicore__ inline void merge_chunks(__ubuf__ float* state,__ubuf__ float* coeff) {
+        auto* base=BUF(__ubuf__,float,Layout<Rows>::Result+Slot*2*DUAL_CHUNK_BYTES);
+        asc_sync_intra_wait(PIPE_V,dual_prod<Slot,0>());
+        merge_chunk<First,Final,G,0>(state,base,coeff);
+        asc_sync_intra_arrive(PIPE_V,dual_ack<Slot,0>());
+        asc_sync_intra_wait(PIPE_V,dual_prod<Slot,1>());
+        merge_chunk<First,Final,G,1>(state,base+DUAL_CHUNK_BYTES/4,coeff);
+        asc_sync_intra_arrive(PIPE_V,dual_ack<Slot,1>());
+        asc_sync_intra_wait(PIPE_V,dual_prod<Slot,0>());
+        merge_chunk<First,Final,G,2>(state,base,coeff);
+        asc_sync_intra_arrive(PIPE_V,dual_ack<Slot,0>());
+        asc_sync_intra_wait(PIPE_V,dual_prod<Slot,1>());
+        merge_chunk<First,Final,G,3>(state,base+DUAL_CHUNK_BYTES/4,coeff);
+        asc_sync_intra_arrive(PIPE_V,dual_ack<Slot,1>());
     }
 
     template<unsigned Slot>
     __aicore__ inline void accumulate(unsigned tile,unsigned count) {
-        auto* value=BUF(__ubuf__,float,V_RESULT+Slot*Rows*D*4);
-        auto* stats=BUF(__ubuf__,float,V_STATS+Slot*P_STAT_BYTES);
-        auto* state=BUF(__ubuf__,float,V_STATE);
-        auto* sink=BUF(__ubuf__,float,V_SINK);
-        if (tile>=active) {
-            finalize_empty<Rows>(state,sink);
+        constexpr bool Dual = Rows == 64;
+        constexpr unsigned G = Dual ? Rows / 2 : Rows;
+        auto* stats=BUF(__ubuf__,float,Layout<Rows>::Stats+Slot*P_STAT_BYTES);
+        auto* sink=BUF(__ubuf__,float,Layout<Rows>::Sink+(Dual ? Slot*G*4 : 0));
+        auto* state=BUF(__ubuf__,float,Layout<Rows>::State+(Dual ? Slot*Layout<Rows>::StateBytes : 0));
+        const unsigned p = Dual ? tile >> 1 : tile;
+        if (Dual ? p >= active : tile >= active) {
+            finalize_empty<G>(state,sink);
             asc_sync_pipe(PIPE_V);
             return;
         }
-        asc_sync_intra_wait(PIPE_V,5+Slot);
-        if (!tile) merge<true,false,Rows>(state,value,stats,sink);
-        else if (tile+1==count) merge<false,true,Rows>(state,value,stats,sink);
-        else merge<false,false,Rows>(state,value,stats,sink);
+        if constexpr (Dual) {
+            auto* coeff=BUF(__ubuf__,float,Layout<Rows>::Prob);
+            const unsigned total=count>>1;
+            if (!p) {
+                prepare_merge<true,false,G>(state,stats,sink,coeff);
+                merge_chunks<Slot,true,false,G>(state,coeff);
+            } else if (p+1==total) {
+                prepare_merge<false,true,G>(state,stats,sink,coeff);
+                merge_chunks<Slot,false,true,G>(state,coeff);
+            } else {
+                prepare_merge<false,false,G>(state,stats,sink,coeff);
+                merge_chunks<Slot,false,false,G>(state,coeff);
+            }
+        } else {
+            auto* value=BUF(__ubuf__,float,Layout<Rows>::Result+Slot*Rows*D*4);
+            asc_sync_intra_wait(PIPE_V,5+Slot);
+            if (!tile) merge<true,false,G>(state,value,stats,sink);
+            else if (tile+1==count) merge<false,true,G>(state,value,stats,sink);
+            else merge<false,false,G>(state,value,stats,sink);
+        }
         asc_sync_pipe(PIPE_V);
     }
 };
@@ -239,6 +420,9 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
     __gm__ float* sink, __gm__ bfloat16_t* zero, __gm__ float* out, unsigned teams, unsigned groups,
     unsigned count, unsigned cmp_rows,unsigned win_rows,float scale) {
     asc_init();
+    constexpr bool Dual = Rows == 64;
+    constexpr unsigned G = Dual ? Rows / 2 : Rows;
+    constexpr unsigned M = G < 16 ? 16 : G;
     const unsigned grid=static_cast<unsigned>(block_num);
     for (unsigned team=static_cast<unsigned>(block_idx); team<teams; team+=grid) {
         auto* selected=slots+static_cast<uint64_t>(team/groups)*count*N;
@@ -252,21 +436,26 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
             const bool tail_live=out[static_cast<uint64_t>(team)*Rows*D]!=0.f;
 #endif
             const unsigned active=tail_live ? count : count-1;
-            load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,Rows,Rows < 16 ? 16 : Rows);
+            load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,G,M);
+            if constexpr (Dual) {
+                load_nz(BUF(__cbuf__,bfloat16_t,L1Q1),q+team*Rows*D+G*D,G,M);
+            }
             FENCE(PIPE_MTE2,PIPE_MTE1);
-            for (unsigned i=0; i<active; i+=2) {
-                Plan::template issue<Rows>(i,active);
+            const unsigned plan_count = Dual ? 2*count : active;
+            const unsigned issue_count = Dual ? 2*active : active;
+            for (unsigned i=0; i<plan_count; i+=2) {
+                Plan::template issue<Rows>(i,issue_count);
                 if constexpr (Plan::drain) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
             }
         }
         if ASC_IS_AIV {
             if (asc_get_sub_block_id()==0) {
-                asc_copy_gm2ub_align(BUF(__ubuf__,float,V_SINK),sink+(team%groups)*Rows,Rows*4);
+                asc_copy_gm2ub_align(BUF(__ubuf__,float,Layout<Rows>::Sink),sink+(team%groups)*Rows,Rows*4);
 #ifdef MEGA_HOST_TEST
                 const bool tail_live=live_gm(selected,tail,bound);
 #else
-                auto* idx=BUF(__ubuf__,int32_t,V_MASK+512);
-                auto* flag=BUF(__ubuf__,float,V_MASK);
+                auto* idx=BUF(__ubuf__,int32_t,Layout<Rows>::Mask+512);
+                auto* flag=BUF(__ubuf__,float,Layout<Rows>::Mask);
                 asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
                 FENCE(PIPE_MTE2,PIPE_V);
                 live_vec(idx,flag,static_cast<int32_t>(bound));
@@ -279,15 +468,23 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
 #endif
                 const unsigned active=tail_live ? count : count-1;
                 VectorContext<Rows> v{selected,cmp_rows,win_rows,scale,active};
-                for (unsigned i=0; i<count; i+=2) {
-                    Plan::consume(v,i,count);
+                const unsigned consume_count = Dual ? 2*count : count;
+                for (unsigned i=0; i<consume_count; i+=2) {
+                    Plan::consume(v,i,consume_count);
                     if constexpr (Plan::drain) {
                         FENCE(PIPE_V,PIPE_MTE3);
                         asc_sync_intra_arrive(PIPE_MTE3,DONE_PAIR);
                     }
                 }
                 FENCE(PIPE_V,PIPE_MTE3);
-                asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,V_STATE),Rows*D*4);
+                if constexpr (Dual) {
+                    for (unsigned s=0; s<2; ++s) {
+                        asc_copy_ub2gm_align(out+team*Rows*D+s*G*D,
+                            BUF(__ubuf__,float,Layout<Rows>::State+s*Layout<Rows>::StateBytes),G*D*4);
+                    }
+                } else {
+                    asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,Layout<Rows>::State),Rows*D*4);
+                }
             } else {
 #ifdef MEGA_HOST_TEST
                 const bool tail_live=live_gm(selected,tail,bound);
