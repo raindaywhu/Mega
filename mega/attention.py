@@ -53,13 +53,22 @@ def pack_selected(selected, valid):
     return kv, mask
 
 
+def _packed(cache):
+    return (
+        cache.ndim == 4
+        and cache.shape[2] == 1
+        and cache.shape[3] in (320, 544)
+        and cache.dtype == torch.uint8
+    )
+
+
 def _map_slots(cache, table, logical, lengths):
-    # BF16 PA_BBND with one shared KV head. Tables are per query row.
+    # BF16 PA_BBND with one shared KV head, or raw MXFP packed rows.
     t = logical.shape[0]
     if (
         cache.ndim != 4
-        or cache.shape[2:] != (1, DIM)
-        or cache.dtype != torch.bfloat16
+        or not (_packed(cache) or cache.shape[2:] == (1, DIM))
+        or not (_packed(cache) or cache.dtype == torch.bfloat16)
         or min(cache.shape[:2]) <= 0
         or table.ndim != 2
         or table.shape[0] != t
@@ -79,7 +88,8 @@ def _map_slots(cache, table, logical, lengths):
     valid = (pos >= 0) & (pos < lengths[:, None]) & (block < table.shape[1])
     valid = valid & (physical >= 0) & (physical < cache.shape[0])
     offset = physical.clamp(0, cache.shape[0] - 1) * page + pos.remainder(page)
-    if cache.numel() // DIM > 2**31 - 1:
+    stride = cache.shape[3] if _packed(cache) else DIM
+    if cache.numel() // stride > 2**31 - 1:
         raise ValueError("int32 slot capacity exceeded")
     return offset.masked_fill(~valid, -1).int()
 
@@ -132,6 +142,10 @@ def resolve_slots(
 
 def materialize(compressed, swa, slots):
     """CPU/eager gather for diagnostics only. PagedAttention never calls this."""
+    if _packed(compressed) or _packed(swa):
+        from .quant import materialize_packed
+
+        return pack_selected(*materialize_packed(compressed, swa, slots))
     ids = slots.long()
 
     def read(cache, index):
@@ -287,8 +301,24 @@ class PagedAttention(_Binding):
         if type(group_heads) is not int or group_heads not in (8, 16, 32, 64):
             raise ValueError("group_heads must be 8, 16, 32 or 64")
         for bank in (compressed, swa):
-            if bank.ndim != 4 or bank.shape[2:] != (1, DIM) or not 1 <= bank.numel() // DIM <= 2**31 - 1:
-                raise ValueError("need BF16 PA_BBND pages with one shared head")
+            packed = _packed(bank)
+            stride = bank.shape[3] if packed else DIM
+            if (
+                bank.ndim != 4
+                or not (packed or bank.shape[2:] == (1, DIM))
+                or not (packed or bank.dtype == torch.bfloat16)
+                or not 1 <= bank.numel() // stride <= 2**31 - 1
+            ):
+                raise ValueError("need BF16 PA_BBND or packed MXFP pages with one shared head")
+        if _packed(compressed) or _packed(swa):
+            if not host_test:
+                raise ValueError("packed MXFP pages are host-reference only until the native kernel")
+            from .quant import dequant_pages
+
+            compressed = (
+                dequant_pages(compressed, compressed.shape[3]) if _packed(compressed) else compressed
+            )
+            swa = dequant_pages(swa, swa.shape[3]) if _packed(swa) else swa
         self.pad = q.new_zeros((DIM,))
         self.bind(
             (q, compressed, swa, slots, sink, self.pad),

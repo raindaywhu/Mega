@@ -115,7 +115,7 @@ def test_long_indices_and_visible_prefix():
 
 
 def test_bad_cache_no_reinterpretation():
-    pages = torch.zeros(1, 128, 1, 544, dtype=torch.uint8)
+    pages = torch.zeros(1, 128, 1, 512, dtype=torch.uint8)
     table = torch.tensor([[0]])
     with pytest.raises(ValueError):
         prepare_decode(pages, table, table[0], pages, table, table[0], table)
@@ -286,6 +286,12 @@ def test_packed_page_roundtrip_matches_bf16_kernel():
     )
     gold = dense_reference(args["q"], kv, valid, sink, args["scale"])
     assert torch.allclose(got, gold, atol=0.01, rtol=0.01)
+    packed_kv, packed_mask = materialize(pc, pw, slots)
+    assert torch.equal(packed_kv, kv) and torch.equal(packed_mask, valid)
+    got_packed = PagedAttention(
+        args["q"], pc, pw, slots, sink, host_test=True, group_heads=8
+    ).enqueue("serial")
+    assert torch.equal(got_packed, got)
 
 
 def test_qsmla_capture_replay():
