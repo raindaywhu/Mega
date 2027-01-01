@@ -160,34 +160,28 @@ __simd_vf__ inline void decode_fp8_rows_vf(__ubuf__ fp8_e4m3fn_t* p, __ubuf__ bf
     vector_bool even = asc_eq(asc_and(idx, one, m16), zero, m16);
     vector_int16_t base16 = asc_shiftright_scalar(idx, static_cast<int16_t>(4), m16);
     vector_int16_t t8 = asc_add_scalar(base16, static_cast<int16_t>(8), m16);
-    vector_uint32_t ix0 = asc_int162uint32(base16, m16, ASC_POSITION_EVEN);
-    vector_uint32_t ix8 = asc_int162uint32(t8, m16, ASC_POSITION_EVEN);
+    vector_uint16_t ix0 = __builtin_bit_cast(vector_uint16_t, base16);
+    vector_uint16_t ix8 = __builtin_bit_cast(vector_uint16_t, t8);
     for (unsigned r = 0; r < 64; ++r) {
       __ubuf__ fp8_e4m3fn_t* pr = p + r * 544u;
       __ubuf__ bfloat16_t* dr = d + r * 512u;
       auto* raw = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(pr) + 512u);
       vector_bfloat16_t sv = asc_loadalign(raw);
-      vector_float se = asc_bfloat162float(sv, m16, ASC_POSITION_EVEN);
-      vector_float so = asc_bfloat162float(sv, m16, ASC_POSITION_ODD);
-      vector_float scal, shi;
-      asc_intlv(scal, shi, se, so);
       for (unsigned c = 0; c < 2; ++c) {
         vector_fp8_e4m3fn_t x = asc_loadalign(pr + c * 256);
         vector_float q0 = asc_e4m32float(x, m8, ASC_DISPERSE_FIRST_QUARTER);
         vector_float q1 = asc_e4m32float(x, m8, ASC_DISPERSE_SECOND_QUARTER);
         vector_float q2 = asc_e4m32float(x, m8, ASC_DISPERSE_THIRD_QUARTER);
         vector_float q3 = asc_e4m32float(x, m8, ASC_DISPERSE_FOURTH_QUARTER);
-        vector_float s = c == 0 ? asc_gather(scal, ix0) : asc_gather(scal, ix8);
-        q0 = asc_mul(q0, s, m32);
-        q1 = asc_mul(q1, s, m32);
-        q2 = asc_mul(q2, s, m32);
-        q3 = asc_mul(q3, s, m32);
         vector_bfloat16_t ya0 = asc_float2bfloat16_rn(q0, m32, ASC_POSITION_EVEN);
         vector_bfloat16_t yb0 = asc_float2bfloat16_rn(q1, m32, ASC_POSITION_ODD);
         vector_bfloat16_t ya1 = asc_float2bfloat16_rn(q2, m32, ASC_POSITION_EVEN);
         vector_bfloat16_t yb1 = asc_float2bfloat16_rn(q3, m32, ASC_POSITION_ODD);
-        asc_storealign(dr + c * 256, asc_select(ya0, yb0, even), m16);
-        asc_storealign(dr + c * 256 + 128, asc_select(ya1, yb1, even), m16);
+        vector_bfloat16_t s = c == 0 ? asc_gather(sv, ix0) : asc_gather(sv, ix8);
+        vector_bfloat16_t y0 = asc_mul(asc_select(ya0, yb0, even), s, m16);
+        vector_bfloat16_t y1 = asc_mul(asc_select(ya1, yb1, even), s, m16);
+        asc_storealign(dr + c * 256, y0, m16);
+        asc_storealign(dr + c * 256 + 128, y1, m16);
       }
     }
 }
@@ -195,6 +189,9 @@ __simd_vf__ inline void decode_fp4_rows_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ bf
     uint32_t n8 = 256, n16 = 128;
     vector_bool m8 = asc_update_mask_b8(n8);
     vector_bool m16 = asc_update_mask_b16(n16);
+    vector_int16_t idx = asc_arange(static_cast<int16_t>(0));
+    vector_uint16_t ix4 = __builtin_bit_cast(vector_uint16_t,
+        asc_shiftright_scalar(idx, static_cast<int16_t>(2), m16));
     for (unsigned r = 0; r < 64; ++r) {
       __ubuf__ fp4x2_e2m1_t* pr = p + r * 320u;
       __ubuf__ bfloat16_t* dr = d + r * 512u;
@@ -205,9 +202,7 @@ __simd_vf__ inline void decode_fp4_rows_vf(__ubuf__ fp4x2_e2m1_t* p, __ubuf__ bf
       vector_bfloat16_t q2 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_THIRD_QUARTER);
       vector_bfloat16_t q3 = asc_e2m1x22bfloat16(x, m8, ASC_DISPERSE_FOURTH_QUARTER);
       vector_bfloat16_t sv = asc_loadalign(raw);
-      vector_bfloat16_t s2, st2, s4, st3;
-      asc_intlv(s2, st2, sv, sv);
-      asc_intlv(s4, st3, s2, s2);
+      vector_bfloat16_t s4 = asc_gather(sv, ix4);
       vector_bfloat16_t y0 = asc_mul(q0, s4, m16);
       vector_bfloat16_t y1 = asc_mul(q1, s4, m16);
       vector_bfloat16_t y2 = asc_mul(q2, s4, m16);
