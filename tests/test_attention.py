@@ -31,7 +31,9 @@ def check_both(inputs, scale=512**-0.5):
     actual = op.enqueue(True).clone()
     assert torch.equal(serial, actual)
     assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, tiled_reference(*inputs, scale), atol=2e-5, rtol=3e-4)
+    torch.testing.assert_close(
+        actual, tiled_reference(*inputs, scale, serial_dot=True), atol=2e-5, rtol=3e-4
+    )
     torch.testing.assert_close(actual, dense_reference(*inputs, scale), atol=0.01, rtol=0.01)
     return actual
 
@@ -103,7 +105,8 @@ def test_logical_to_physical_and_invalid_pages():
 
 
 def test_long_indices_and_visible_prefix():
-    cache = torch.randn(4, 128, 1, 512).bfloat16()
+    # This seed crosses a BF16 rounding midpoint with a different QK reduction order.
+    cache = torch.randn(4, 128, 1, 512, generator=torch.Generator().manual_seed(13)).bfloat16()
     table = torch.tensor([[3, 2, 1, 0]])
     seq = torch.tensor([511])
     ids = torch.arange(385)[None, :]

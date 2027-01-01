@@ -4,10 +4,16 @@
 
 第一版把已选压缩 KV 和滑窗 KV 的分页取数、QK、掩码、Softmax、PV、跨块在线合并和 attention sink 放进一次 `__mix__(1,2)` 启动。每组 AIC、AIV0、AIV1 执行不同程序。离线生成器固定发射顺序和缓冲复用，设备按请求读取实际物理行号。多请求并行时，重点比较同一份 KV 服务 8、16 或 32 头的代价。
 
-**状态**　已有 Ascend 设备源码、C ABI、Python 调用、主机功能检查和上板脚本。主线已完成[四轮 950DT 实测](docs/round4.md)，覆盖 10 组矩阵与 14 组吞吐测量。本分支修复了[部分有效尾块的误判](docs/validation.md#尾块专项回归)，该修复待重新上板。`teams > 32` 通过 persistent team 循环分波执行。设备入口使用 BF16 KV。A5 MXFP4／MXFP8 支持离线解包回放。尚未实现设备端混合反量化、Indexer／TopK、投影、跨层执行和服务引擎注册。
+**当前阶段**　[第四轮 950DT 板测](docs/round4.md)中，B64、H64、TopK512 的 BF16 核心为 137.67 µs。此值不含分页索引转换和量化解包，尚无同口径原生 QSMLA 实测。本分支包含[尾块修复](docs/validation.md#尾块专项回归)及原生和 Mega 的配对测试。主机功能验证通过，待 950DT 验证。
+
+**量化边界**　沿用社区按算子选精度的方式。CANN 路径读取滑窗 MXFP8、压缩 MXFP4，均带 BF16 scale。当前 `mega_packed` 用独立设备操作解包并调用原 BF16 核心，计入输出转 BF16 的时间。片上融合解包、Indexer／TopK、投影、跨层执行和服务引擎注册尚待实现。
 
 | 入口 | 用途 |
 | --- | --- |
+| [原生 QSMLA 对照操作手册](docs/QSMLA_AB.md) | 上板先取 native，再跑修复回归和三种子 A/B，附结果解释和故障定位 |
+| [工作计划与进度](docs/WORK_PLAN.md) · [实验模板](docs/experiments/TEMPLATE.md) | 四轮结果、未决任务、决策条件、分工和反馈标准 |
+| [详细设计](docs/DETAILED_DESIGN.md) | vLLM 和 CANN 的精度与分发、片上资源、调度和融合设计 |
+| [配对测试](mega/compare_qsmla.py) · [输入与解包](mega/qsmla_inputs.py) · [统计](plans/qsmla_report.py) | 区分原生、核心、完整 packed 接口和历史复测 |
 | [设计和源码对比](docs/design.md) | TPOT41、PyPTO 主仓、pypto-lib 与 vLLM-Ascend 的差异，吞吐假设和资源账本 |
 | [950DT 验证说明](docs/validation.md) | 编译、正确性、吞吐、真实数据回放、结果反馈 |
 | [调度生成器](plans/generate.py) 和 [生成结果](csrc/plans.inc) | 检查依赖，固化五种程序顺序 |
@@ -15,7 +21,17 @@
 | [调用接口](mega/attention.py) 和 [回放适配](mega/replay.py) | 页表映射、绑定、参考计算、真实数据转换 |
 | [验证](mega/verify.py) 和 [离线选型](plans/rank.py) | 同形状对照，在时延预算内选择每批查询吞吐最高的方案 |
 
-## 快速验证
+## 先取原生基线
+
+在已加载目标服务软件栈的 950DT 空闲卡上执行。此命令不编译 Mega。
+
+```bash
+bash scripts/qsmla.sh native --device 0 --case full --mode eager --samples 30 --burst 1
+```
+
+完成下方正确性验证后用 `bash scripts/qsmla_series.sh 0 both graph 64` 运行三种子配对测试。只用 `native` 和 `mega_packed` 判断同接口差距。详见[测试手册](docs/QSMLA_AB.md)。
+
+## 原核心快速验证
 
 在已加载配套 CANN、torch 和 torch_npu 的隔离测试卡上运行。每一步通过后再继续。
 

@@ -25,7 +25,7 @@ from .attention import (
 )
 
 
-def synthetic(tokens, heads, topk, seed):
+def synthetic_inputs(tokens, heads, topk, seed, *, full=False):
     """Small unrelated page pools; topk is the selected width, not context length."""
     g = torch.Generator().manual_seed(seed)
     q = torch.randn(tokens, heads, DIM, generator=g).bfloat16()
@@ -41,11 +41,18 @@ def synthetic(tokens, heads, topk, seed):
     logical = torch.stack(
         [torch.randperm(pages * TILE - 3, generator=g)[:topk] for _ in range(tokens)]
     ).int()
-    if tokens > 1:
+    if full:
+        lens.clamp_min_(TILE)
+    elif tokens > 1:
         logical[-1].fill_(-1)
-    if topk:
+    if topk and not full:
         # Keep the one live tail entry at K=513. The second query is empty.
         logical[0, 0 if topk > 1 and topk % (2 * TILE) == 1 else -1] = -1
+    return q, sink, swa, st, lens, cmp, ct, visible, logical
+
+
+def synthetic(tokens, heads, topk, seed):
+    q, sink, swa, st, lens, cmp, ct, visible, logical = synthetic_inputs(tokens, heads, topk, seed)
     slots = resolve_slots(swa, st, lens, cmp, ct, visible, logical)
     return dict(q=q, compressed=cmp, swa=swa, slots=slots, sink=sink, scale=DEFAULT_SCALE)
 

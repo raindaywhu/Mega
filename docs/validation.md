@@ -1,11 +1,13 @@
 # 950DT 上板、对照与反馈
 
+本文验证 BF16 核心与尾块。量化原生基线和完整接口比较见[QSMLA 板测手册](QSMLA_AB.md)。
+
 ## 先拿到可靠的正确性结果
 
 请使用隔离的 950DT 测试卡。加载与机器匹配的 CANN 环境，并在配套的 torch / torch_npu 环境运行。需要 Python 3.10+、含 `c_api/asc_simd.h` 的毕昇工具链和 GNU timeout。脚本读取 `ASCEND_HOME_PATH` 或 `ASCEND_TOOLKIT_HOME`。首次验证无需下载模型。
 
 ```bash
-git clone -b fix/tail-live-reduction https://github.com/raindaywhu/Mega.git
+git clone -b bench/qsmla-950dt https://github.com/raindaywhu/Mega.git
 cd Mega
 git rev-parse HEAD
 npu-smi info
