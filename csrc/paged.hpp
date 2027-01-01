@@ -445,7 +445,8 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
             const unsigned issue_count = Dual ? 2*active : active;
             for (unsigned i=0; i<plan_count; i+=2) {
                 Plan::template issue<Rows>(i,issue_count);
-                if constexpr (Plan::drain) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
+                if constexpr (Plan::drain)
+                    if (!Dual || (i >> 1) < active) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
             }
         }
         if ASC_IS_AIV {
@@ -472,8 +473,10 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
                 for (unsigned i=0; i<consume_count; i+=2) {
                     Plan::consume(v,i,consume_count);
                     if constexpr (Plan::drain) {
-                        FENCE(PIPE_V,PIPE_MTE3);
-                        asc_sync_intra_arrive(PIPE_MTE3,DONE_PAIR);
+                        if (!Dual || (i >> 1) < active) {
+                            FENCE(PIPE_V,PIPE_MTE3);
+                            asc_sync_intra_arrive(PIPE_MTE3,DONE_PAIR);
+                        }
                     }
                 }
                 FENCE(PIPE_V,PIPE_MTE3);
