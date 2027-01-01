@@ -2,12 +2,14 @@
 
 面向 Ascend 950DT 和 DeepSeek V4.1-Flash 的**高吞吐 Decode Attention 静态 MPMD 实验**。
 
-第一版把已选压缩 KV 和滑窗 KV 的分页取数、QK、掩码、Softmax、PV、跨块在线合并和 attention sink 放进一次 `__mix__(1,2)` 启动。每组 AIC、AIV0、AIV1 执行不同程序。离线生成器固定发射顺序和缓冲复用，设备按请求读取实际物理行号。多请求并行时，重点比较同一份 KV 服务 8 头或 16 头的代价。
+**当前进度**　[Round 28](docs/round28.md) 的 H64 静态混合内核已支持直接读取滑窗 MXFP8 与压缩 MXFP4 页。两个 32 头半块共享一次 KV 搬入，AIC 和两个 AIV 分时复用各自的计算资源。B64、H64、TopK512 的 packed 内核 profiler 中位数为 66.18 µs，Event P50 为 88.76 µs。原生比较需要同卡重测。
 
-**状态**　已有 Ascend 设备源码、C ABI、Python 调用、主机功能检查和上板脚本。已在 Ascend950DT 上完成烟测、11 组矩阵回归与 14 组吞吐测量（最新一轮见[Round 5](docs/round5.md)：Rows64 两个 32 行半块共享一次 KV 搬入，64×64×512 p50 76.34 µs）；`teams > 32` 通过 persistent team 循环分波执行。设备入口使用 BF16 KV。A5 MXFP4／MXFP8 支持离线解包回放。尚未实现设备端混合反量化、Indexer／TopK、投影、跨层执行和服务引擎注册。
+**本分支**　提供从两路逻辑索引、量化页表到 BF16 输出的配对测试，计入 Mega 的索引转换和输出转换。完整 Attention 层中的投影、缓存更新、Indexer、TopK 和 vLLM 接入仍待验证。详见[上板手册和整层原型计划](docs/R28_TO_LAYER.md)。
 
 | 入口 | 用途 |
 | --- | --- |
+| [Round 28 量化对照](docs/R28_TO_LAYER.md) | 同卡三种子运行、指标边界和完整 Attention 层实验 |
+| [量化入口](mega/packed_decode.py) 和 [配对测试](mega/compare_qsmla.py) | 比较原生 QSMLA、预解析 slots 的量化核心及包含映射和输出转换的 Mega |
 | [设计和源码对比](docs/design.md) | TPOT41、PyPTO 主仓、pypto-lib 与 vLLM-Ascend 的差异，吞吐假设和资源账本 |
 | [950DT 验证说明](docs/validation.md) | 编译、正确性、吞吐、真实数据回放、结果反馈 |
 | [调度生成器](plans/generate.py) 和 [生成结果](csrc/plans.inc) | 检查依赖，固化五种程序顺序 |

@@ -14,19 +14,76 @@ PLANS = (
 )
 HEADER = Path(__file__).resolve().parents[1] / "csrc" / "plans.inc"
 
+# Ownership of logical jobs in one resident 1C2V team. Distinct slots are
+# storage, never extra compute engines. DMA issue/completion is finer grained
+# than this graph and must be checked separately with the device trace.
+EXCLUSIVE = {"AIC": "QP", "AIV0": "FU", "AIV1": "G"}
 
-def verify(depth, cube, vec, rounds, drain=True):
+
+def check_exclusive(edges, extra=None):
+    """Require a real order between every pair of users of an exclusive resource.
+
+    An arbitrary topological sort would silently serialize independent jobs.
+    Instead use transitive predecessors, without inserting any new wait edges.
+    Optional groups name additional exclusive resources, e.g. a scratch slot.
+    """
+    owners = dict(EXCLUSIVE)
+    for resource, ops in (extra or {}).items():
+        if resource in owners or not ops or set(ops) - set("GQFPU"):
+            raise ValueError(f"invalid exclusive resource {resource}")
+        owners[resource] = ops
+    before = {}
+    users = {name: [] for name in owners}
+    remaining = set(edges)
+    while remaining:
+        ready = sorted(k for k in remaining if edges[k] <= before.keys())
+        if not ready:
+            raise ValueError("deadlocked static schedule")
+        for node in ready:
+            prev = set(edges[node])
+            for immediate in edges[node]:
+                prev.update(before[immediate])
+            op, tile = node
+            if not any(op in ops for ops in EXCLUSIVE.values()):
+                raise ValueError(f"unassigned job {op}")
+            for name, ops in owners.items():
+                if op not in ops:
+                    continue
+                # All earlier users already form a chain, so testing its tail
+                # proves order with every earlier user by transitivity.
+                if users[name] and users[name][-1] not in prev:
+                    a, b = users[name][-1]
+                    raise ValueError(f"{name} contention: no order between {a}{b} and {op}{tile}")
+                users[name].append(node)
+            before[node] = prev
+            remaining.remove(node)
+    return users
+
+
+def verify(depth, cube, vec, rounds, drain=True, *, extra_exclusive=None, dual=False):
     """Prove acyclicity of a finite expansion including L1 reuse and pair drain."""
     if sorted(cube.split()) != ["P0", "P1", "Q0", "Q1"] or sorted(vec.split()) != ["F0", "F1", "U0", "U1"]:
         raise ValueError("missing or duplicate operation")
-    if depth not in (1, 2, 3) or vec.split().index("U0") > vec.split().index("U1"):
+    if rounds < 1 or depth not in (1, 2, 3) or vec.split().index("U0") > vec.split().index("U1"):
         raise ValueError("invalid storage depth or update order")
+    # In H64 one iteration runs two 32-head halves of the SAME KV tile.
+    # Only Q0 waits for FILLED. The second PV returns the single RELEASED
+    # credit, and F1 reuses F0's mask. Never infer ordering from the role labels.
+    halves = 2 if dual else 1
+    if dual and any(
+        seq.index(a) > seq.index(b)
+        for seq, a, b in ((cube, "Q0", "Q1"), (cube, "P0", "P1"), (vec, "F0", "F1"))
+    ):
+        raise ValueError("dual requires ordered halves for fill, release and mask")
     edges = {}
+    for page in range(2 * rounds // halves):
+        edges["G", page] = {("G", page - 1)} if page else set()
+        if page >= depth:
+            last_reader = (page - depth + 1) * halves - 1
+            edges["G", page].add(("P", last_reader))
     for i in range(2 * rounds):
-        edges["G", i] = {("G", i - 1)} if i else set()
-        if i >= depth:
-            edges["G", i].add(("P", i - depth))
-        for a, b in zip("GQFP", "QFPU", strict=True):
+        edges["Q", i] = {("G", i // halves)} if i % halves == 0 else set()
+        for a, b in zip("QFP", "FPU", strict=True):
             edges[b, i] = {(a, i)}
     for seq in (cube, vec):
         previous = None
@@ -50,13 +107,7 @@ def verify(depth, cube, vec, rounds, drain=True):
                     todo.extend(edges[node])
             if (read, i - 2) not in seen:
                 raise ValueError(f"{write} overwrites a live slot")
-    # Kahn's algorithm on individual tile operations, including program order.
-    seen = set()
-    while len(seen) < len(edges):
-        ready = {k for k, v in edges.items() if k not in seen and v <= seen}
-        if not ready:
-            raise ValueError("deadlocked static schedule")
-        seen.update(ready)
+    return check_exclusive(edges, extra_exclusive)
 
 
 def generate():
@@ -64,6 +115,7 @@ def generate():
     for idx, (name, depth, drain, ping, cube, vec) in enumerate(PLANS):
         for r in (1, 2, 3, 7, 17):
             verify(depth, cube, vec, r, drain)
+            verify(depth, cube, vec, r, drain, dual=True)
         lines += [
             f"// {name}:  AIC {cube} | AIV0 {vec} | AIV1 gather, depth {depth}",
             f"struct Plan{idx} {{",
@@ -91,10 +143,17 @@ def generate():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--show-roles", action="store_true", help="print logical order for two tile pairs")
     args = parser.parse_args()
     rendered = generate()
+    if args.show_roles:
+        for name, depth, drain, _, cube, vec in PLANS:
+            for dual in (False, True):
+                print(name, "H64 dual" if dual else "single")
+                for role, jobs in verify(depth, cube, vec, 2, drain, dual=dual).items():
+                    print(" ", role, " ".join(f"{op}{i}" for op, i in jobs))
     if args.check:
         if HEADER.read_text() != rendered:
             raise SystemExit("stale csrc/plans.inc")
-    else:
+    elif not args.show_roles:
         HEADER.write_text(rendered)
