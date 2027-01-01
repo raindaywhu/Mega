@@ -28,6 +28,7 @@
 #define ASC_IS_AIC (host::role == 0)
 #define ASC_IS_AIV (host::role != 0)
 using bfloat16_t = uint16_t;
+using event_t = int;
 using vector_bool = std::array<bool, 64>;
 using vector_float = std::array<float, 64>;
 using vector_bfloat16_t = std::array<uint32_t, 64>;
@@ -43,6 +44,8 @@ enum {
     PIPE_ALL,
     EVENT_ID0,
     EVENT_ID1,
+    EVENT_ID2,
+    EVENT_ID3,
     PAT_ALL = 64,
     PAT_VL8 = 8,
     ASC_POSITION_EVEN
@@ -62,7 +65,7 @@ inline void check(bool ok) {
 struct Team {
     alignas(64) uint8_t ub[2][128 * 1024]{}, l1[512 * 1024]{}, a[65536]{}, b[65536]{}, c[131072]{};
     bool flags[2][32]{};
-    bool local[3][PIPE_ALL][PIPE_ALL][2]{};
+    bool local[3][PIPE_ALL][PIPE_ALL][8]{};
     std::mutex lock;
     std::condition_variable cv;
     bool stopped = false;
@@ -124,7 +127,7 @@ inline void event(unsigned id, bool send) {
 inline void asc_init() {}
 inline void asc_sync_pipe(int) {}
 inline void local_event(int a, int b, int id, bool send) {
-    host::check(id == EVENT_ID0 || id == EVENT_ID1);
+    host::check(id >= EVENT_ID0 && id <= EVENT_ID3);
     bool& active = host::team->local[host::role][a][b][id - EVENT_ID0];
     host::check(active != send);
     active = send;

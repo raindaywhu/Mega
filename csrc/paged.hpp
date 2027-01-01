@@ -26,16 +26,21 @@ __aicore__ inline void ring_event(unsigned slot) {
     }
 }
 
+// Two 16-row staging buffers let MTE2 (GM->UB) and MTE3 (UB->L1) overlap:
+// while stripe s is being written to L1, stripe s+1 is already being fetched.
+// Consecutive physical rows are still coalesced into one GM read (the SWA tile
+// is usually one or two long runs), and masked rows reuse a single UB zero row.
 template<unsigned Depth>
 __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* window,
                                   __gm__ bfloat16_t* zero, __gm__ int32_t* slots,
                                   unsigned cmp_rows, unsigned win_rows, unsigned count) {
     auto* ids = BUF(__ubuf__, int32_t, 0);
-    auto* rows = BUF(__ubuf__, bfloat16_t, 1024);
-    constexpr unsigned Stripe = 16;
-    // All masked rows reuse a single UB zero vector for the entire query.
-    auto* padding = BUF(__ubuf__, bfloat16_t, 1024+Stripe*D*2);
-    asc_copy_gm2ub_align(padding,zero,D*2);
+    constexpr unsigned Stripe = 16, Rows0 = 1024, Rows1 = Rows0 + Stripe*D*2;
+    constexpr unsigned Padding = Rows1 + Stripe*D*2;
+    static_assert(Padding + D*2 <= 128*1024);
+    auto* padding = BUF(__ubuf__, bfloat16_t, Padding);
+    asc_copy_gm2ub_align(padding, zero, D*2);
+    unsigned stripe = 0;
     for (unsigned i=0; i<count; ++i) {
         const unsigned buf = i % Depth;
         if (i>=Depth) ring_event<false,false>(buf);
@@ -43,29 +48,37 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
         const unsigned bound = i==1 ? win_rows : cmp_rows;
         asc_copy_gm2ub_align(ids, slots+i*N, N*sizeof(int32_t));
         FENCE(PIPE_MTE2, PIPE_S);
-        for (unsigned base=0; base<N; base+=Stripe) {
-            // Coalesce consecutive physical rows within each 16 KiB stripe.
+        for (unsigned base=0; base<N; base+=Stripe,++stripe) {
+            const unsigned b = stripe & 1;
+            const event_t ready = static_cast<event_t>(b ? EVENT_ID1 : EVENT_ID0);
+            const event_t free = static_cast<event_t>(b ? EVENT_ID3 : EVENT_ID2);
+            auto* rows = BUF(__ubuf__, bfloat16_t, b ? Rows1 : Rows0);
+            if (stripe>=2) asc_sync_wait(PIPE_MTE3, PIPE_MTE2, free);
             for (unsigned j=0; j<Stripe;) {
                 const unsigned id = static_cast<unsigned>(ids[base+j]);
-                unsigned run=1;
+                unsigned run = 1;
                 if (id<bound) {
                     while (j+run<Stripe && id+run<bound &&
                            static_cast<unsigned>(ids[base+j+run])==id+run) ++run;
-                    asc_copy_gm2ub_align(rows+j*D,bank+static_cast<uint64_t>(id)*D,run*D*2);
+                    asc_copy_gm2ub_align(rows+j*D, bank+static_cast<uint64_t>(id)*D, run*D*2);
                 }
-                j+=run;
+                j += run;
             }
-            FENCE(PIPE_MTE2, PIPE_MTE3);
-            // Row-major BF16 to NZ. Destination jumps 128 rows per 16 columns.
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE3, ready);
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE3, ready);
+            // Row-major BF16 to NZ. Destination jumps N rows per 16 columns.
             for (unsigned j=0; j<Stripe; ++j) {
-                unsigned off=L1KV+buf*KV_BYTES+(base+j)*32;
-                auto* src=static_cast<unsigned>(ids[base+j])<bound ? rows+j*D : padding;
-                asc_copy_ub2l1(BUF(__cbuf__,void,off),src,D/16,1,0,N-1);
+                auto* src = static_cast<unsigned>(ids[base+j])<bound ? rows+j*D : padding;
+                asc_copy_ub2l1(BUF(__cbuf__,void,L1KV+buf*KV_BYTES+(base+j)*32),
+                               src, D/16, 1, 0, N-1);
             }
-            FENCE(PIPE_MTE3, PIPE_MTE2);
+            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, free);
         }
         ring_event<true,false>(buf);
     }
+    // Drain the two outstanding free credits so event counters reset per team.
+    asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+    asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
 }
 
 template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
