@@ -8,14 +8,14 @@
       "focus": ["kv", "index"],
       "upstream": ["plan", "kv", "index"],
       "reuse": ["kv", "score"],
-      "goal": "先读设备预检及 score_probe，按索引精度直接接 index_score，CANN 路径复用匹配的 KV VF，FlashMLA 另做 528/288 的打包。L2→L3 第一个真实依赖。在 csrc/target40.asc 由一个设备入口处理 L2 的 C2 压缩、索引、TopK、写窗以及 L3 的真实读取和独立写窗。可从参考投影输入切入。覆盖正常、扰动、恢复和无压缩行。不在此关实现整套 MoE。分别验证 C2 页长 64、SWA 页长 128、真实 page pitch、CANN 544/320 与 FlashMLA 528/288 两套输入。复用 pre-RoPE latent 做索引，校验有效压缩长度、环形窗、无效槽位和换代。测一次映射后 L3 复用，禁止复用 SWA。"
+      "goal": "先检查 preflight.cross_layer 和 mega_kv_pair 的真实结果，复用现有实现并修复首个失败点。先读设备预检及 score_probe，按索引精度直接接 index_score，CANN 路径复用匹配的 KV VF，FlashMLA 另做 528/288 的打包。L2→L3 第一个真实依赖。在 csrc/target40.asc 由一个设备入口处理 L2 的 C2 压缩、索引、TopK、写窗以及 L3 的真实读取和独立写窗。可从参考投影输入切入。覆盖正常、扰动、恢复和无压缩行。不在此关实现整套 MoE。分别验证 C2 页长 64、SWA 页长 128、真实 page pitch、CANN 544/320 与 FlashMLA 528/288 两套输入。复用 pre-RoPE latent 做索引，校验有效压缩长度、环形窗、无效槽位和换代。测一次映射后 L3 复用，禁止复用 SWA。"
     },
     {
       "name": "l2_l3_attn", "kind": "develop", "layers": [2,3],
       "focus": ["attention"],
       "upstream": ["plan", "attention", "kv", "index"],
-      "reuse": ["kv", "score", "qkv", "flash", "wo"],
-      "goal": "沿用 flash_wo_b64 的直接布局交接和诊断 ABI。必须接 qkv_b64 并核实 Q-A ×2、scale 和 BF16 索引分支。诊断的预选输入不得替代本关真实索引。在上一关基础上完成两层投影、RoPE、真实稀疏 Attention 和输出投影。首选已接入的 FlashMLA 设备调用和 DeepGEMM Wo。paged_team_body 留作独立对照。可用参考提供进入 L3 的 HC，压缩 KV 和索引必须由本次 L2 生产。验证仅滑窗、尾块、页表换代。先保留正确性路径，再对照 Q-A 1280 与 KV 512 合并投影、Q 旋转量化、Attention 输出共轭旋转直连 WoA/WoB。检查是否真的省掉中间写回。对照实际 CANN 或 FlashMLA 的顺序与缩放。"
+      "reuse": ["kv", "score", "c2", "qkv", "flash", "wo"],
+      "goal": "先检查 mega_attention_pair，保留 mega_kv_pair 回归。核验 36864→32768 行距、C2 输出、索引 Q 和 weights_proj，禁止注入 L2 中间投影及选中结果。沿用 flash_wo_b64 的直接布局交接和诊断 ABI。必须接 qkv_b64 并核实 Q-A ×2、scale 和 BF16 索引分支。诊断的预选输入不得替代本关真实索引。在上一关基础上完成两层投影、RoPE、真实稀疏 Attention 和输出投影。首选已接入的 FlashMLA 设备调用和 DeepGEMM Wo。paged_team_body 留作独立对照。可用参考提供进入 L3 的 HC，压缩 KV 和索引必须由本次 L2 生产。验证仅滑窗、尾块、页表换代。先保留正确性路径，再对照 Q-A 1280 与 KV 512 合并投影、Q 旋转量化、Attention 输出共轭旋转直连 WoA/WoB。检查是否真的省掉中间写回。对照实际 CANN 或 FlashMLA 的顺序与缩放。"
     },
     {
       "name": "l2_l3", "kind": "develop", "layers": [2,3],

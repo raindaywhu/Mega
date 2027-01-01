@@ -1,0 +1,27 @@
+{
+  "format": "grid32-v1",
+  "entries": {
+    "mega_kv_pair": [
+      {"id":"produce","unit":"AIV","after":[],"writes":["swa2","long","index"]},
+      {"id":"score","unit":"mix","after":["produce"],"reads":{"index":"produce"},"writes":["logits"]},
+      {"id":"select","unit":"AIV","after":["score"],"reads":{"long":"produce","logits":"score"},"writes":["selection"]},
+      {"id":"consume","unit":"AIV","after":["select"],"reads":{"long":"produce","selection":"select"},"writes":["swa3"]},
+      {"id":"windows","unit":"AIV","after":["consume"],"reads":{"swa2":"produce","swa3":"consume"}}
+    ],
+    "mega_attention_pair": [
+      {"id":"qkv2","unit":"mix","after":[],"writes":["swa2","q"]},
+      {"id":"c2","unit":"mix","after":["qkv2"],"writes":["projection"]},
+      {"id":"pack","unit":"AIV","after":["c2"],"reads":{"projection":"c2","q":"qkv2"},"writes":["index_query","pooled_input"]},
+      {"id":"produce","unit":"AIV","after":["pack"],"reads":{"pooled_input":"pack"},"writes":["long","index"]},
+      {"id":"score","unit":"mix","after":["produce"],"reads":{"index":"produce","index_query":"pack"},"writes":["logits"]},
+      {"id":"select","unit":"AIV","after":["score"],"reads":{"long":"produce","logits":"score"},"writes":["selection"]},
+      {"id":"flash2","unit":"mix","after":["select"],"reads":{"swa2":"qkv2","q":"qkv2","long":"produce","selection":"select"},"writes":["context","sf"]},
+      {"id":"wo2","unit":"mix","after":["flash2"],"reads":{"context":"flash2","sf":"flash2"},"writes":["out2"]},
+      {"id":"qkv3","unit":"mix","after":["wo2"],"writes":["swa3","q"]},
+      {"id":"consume","unit":"AIV","after":["qkv3"],"reads":{"long":"produce","selection":"select"}},
+      {"id":"windows","unit":"AIV","after":["consume"],"reads":{"swa2":"qkv2","swa3":"qkv3"}},
+      {"id":"flash3","unit":"mix","after":["windows"],"reads":{"swa3":"qkv3","q":"qkv3","long":"produce","selection":"select"},"writes":["context","sf"]},
+      {"id":"wo3","unit":"mix","after":["flash3"],"reads":{"context":"flash3","sf":"flash3"},"writes":["out3"]}
+    ]
+  }
+}

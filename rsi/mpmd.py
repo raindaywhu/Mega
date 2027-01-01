@@ -16,7 +16,64 @@ def _name(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def expand_grid(stages):
+    """Expand one rank's explicit grid joins without assuming list order.
+
+    All participants read the declared generations. The last AIV0 fence
+    publishes the whole stage after every participant has joined. This models
+    an ownership boundary, not the hardware duration of barrier instructions.
+    """
+    if not isinstance(stages, list) or not stages:
+        raise ValueError("empty grid")
+    jobs = []
+    names = set()
+    for stage in stages:
+        if (
+            not isinstance(stage, dict)
+            or set(stage) - {"id", "unit", "after", "reads", "writes"}
+            or not _name(stage.get("id"))
+            or "/" in stage["id"]
+            or stage.get("unit") not in ("AIV", "mix")
+            or not isinstance(stage.get("after"), list)
+        ):
+            raise ValueError("invalid grid stage")
+        names.add(stage["id"])
+    for stage in stages:
+        name = stage["id"]
+        if any(not _name(x) or x not in names for x in stage["after"]):
+            raise ValueError("grid dependency must name a stage completion")
+        participants = []
+        for unit, count in (("AIV", 64), ("AIC", 32 if stage["unit"] == "mix" else 0)):
+            for core in range(count):
+                ident = f"{name}/{unit}{core}"
+                participants.append(ident)
+                jobs.append(
+                    dict(
+                        id=ident,
+                        rank=0,
+                        unit=unit,
+                        core=core,
+                        after=stage["after"],
+                        reads=stage.get("reads", {}),
+                    )
+                )
+        jobs.append(
+            dict(id=name, rank=0, unit="AIV", core=0, after=participants, writes=stage.get("writes", []))
+        )
+    return jobs
+
+
 def verify(jobs):
+    if isinstance(jobs, dict):
+        if (
+            set(jobs) != {"format", "entries"}
+            or jobs["format"] != "grid32-v1"
+            or not isinstance(jobs["entries"], dict)
+            or not jobs["entries"]
+            or not all(map(_name, jobs["entries"]))
+        ):
+            raise ValueError("invalid grid plan")
+        return {entry: verify(expand_grid(stages)) for entry, stages in jobs["entries"].items()}
     if not isinstance(jobs, list) or not jobs:
         raise ValueError("provide a nonempty MPMD job list")
     graph, by_id = {}, {}

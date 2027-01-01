@@ -25,7 +25,7 @@ python3 rsi/upstream_check.py
 python3 rsi/upstream.py sync --vllm /src/vllm-ascend --deepgemm /src/DeepGEMM-Ascend --flashmla /src/FlashMLA --pod /src/DeepGEMM-Ascend-public
 ```
 
-[锁文件](../rsi/upstream.lock.json)列出每个文件的 SHA-256。160 个不同文件中 35 个属于测试目录。缓存默认位于 rsi/run-upstream/files.json，受 Git 忽略。sync 准备参考和待转换的锁定源码，audit 和默认带卡任务会重新核对文件集合和哈希。需要其他路径时，sync、audit、差分、doctor、start 和恢复命令使用相同的 --upstream 目录。不要把它放进 --references。后者供部署补丁、TPOT41 和 PyPTO 等额外参考。
+[锁文件](../rsi/upstream.lock.json)列出每个文件的 SHA-256。161 个不同文件中 35 个属于测试目录。缓存默认位于 rsi/run-upstream/files.json，受 Git 忽略。sync 准备参考和待转换的锁定源码，audit 和默认带卡任务会重新核对文件集合和哈希。需要其他路径时，sync、audit、差分、doctor、start 和恢复命令使用相同的 --upstream 目录。不要把它放进 --references。后者供部署补丁、TPOT41 和 PyPTO 等额外参考。
 
 用 `python3 rsi/upstream.py heads` 对照各仓远端 HEAD，POD 使用 develop/main。若有新提交，先在独立工作树比较命中的调用条件、字节布局、依赖和原测试。审核变动的函数及执行范围，更新锁文件、差分适配与负例，重跑检查。新状态目录使用新锁，冻结中的实验继续使用原锁。部署版本另外记录 vLLM、CANN、torch_npu、驱动、第三方算子、权重与精度配置，不能以仓库 HEAD 代替实际命中路径。
 

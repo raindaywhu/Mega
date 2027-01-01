@@ -87,6 +87,7 @@ def pod_header(src, name):
 EXTRA = {
     "mqa_logits.hpp": ("mqa_logits_impl", "paged_mqa_logits_impl"),
     "paged_sparse_mqa_logits.hpp": ("paged_sparse_mqa_logits_impl",),
+    "bf16_gemm.hpp": ("bf16_gemm_impl",),
     "fp8_gemm.hpp": ("fp8_gemm_impl",),
 }
 
@@ -97,7 +98,7 @@ def explicit_stages(src, names):
     if src.count("    asc_init();") != len(names):
         raise ValueError("unrecognized initialization")
     for name in names:
-        mix = "1, kDirectStore ? 0 : 2" if name == "fp8_gemm_impl" else "1, 2"
+        mix = "1, kDirectStore ? 0 : 2" if name in ("fp8_gemm_impl", "bf16_gemm_impl") else "1, 2"
         src = once(
             src,
             "__global__ __mix__(" + mix + ") void " + name + "(",
@@ -105,7 +106,7 @@ def explicit_stages(src, names):
         )
     replacement = (
         '    static_assert(!kDirectStore, "This stage requires the mixed GEMM variant");'
-        if names == ("fp8_gemm_impl",)
+        if names in (("fp8_gemm_impl",), ("bf16_gemm_impl",))
         else "    // Caller owns one-time initialization."
     )
     src = src.replace("    asc_init();", replacement)
@@ -268,6 +269,7 @@ int main() {
 # Type/instantiation test only. No host wrapper, no allocations or launches.
 QKV = r"""
 #include "target40/projections.hpp"
+#include "target40/c2.hpp"
 #include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
 using namespace deep_gemm;
 #ifndef DG_DEVICE_CODE
@@ -276,6 +278,11 @@ using namespace deep_gemm;
 __global__ __mix__(1, 2) void mega_qkv_compile_probe(experimental::QKVLoRAArgs args) {
     asc_init();
     mega::v41::qkv_b64(args);
+    mega::v41::qkv_index_b64(args);
+}
+__global__ __mix__(1, 2) void mega_c2_compile_probe(mega::v41::C2Args args) {
+    asc_init();
+    mega::v41::c2_b64(args);
 }
 __global__ __mix__(1, 2) void mega_wo_compile_probe(mega_wo::WvOProjArgs args) {
     asc_init();
@@ -392,6 +399,7 @@ def stage(pkg, output, host_check):
 CALLS = {
     "kv": ("VFProcessMxFp4Group16RowBatchPerfVF", "VFProcessMxFp8FullRowPerfVF"),
     "score": ("paged_mqa_logits_impl_stage", "mqa_logits_core_impl", "mqa_logits_impl_stage"),
+    "c2": ("bf16_gemm_impl_stage",),
     "qkv": ("v41f_qkv_lora_kernel_stage", "qkv_projection"),
     "flash": ("sparse_attn_fwd_kernel_devfunc",),
     "wo": ("v41f_wv_o_proj_kernel_stage",),

@@ -1,0 +1,9 @@
+{
+  "kv": {
+    "reason": "The diagnostic FlashMLA specialization consumes 288/528 byte rows and arbitrary aligned page pitch. The CANN 320/544 byte VF path cannot write these rows verbatim.",
+    "source": "flashmla/tests/quant.py::quantize_k_cache",
+    "file": "csrc/target40/kv_core.hpp",
+    "symbol": "store_c2_mxfp4",
+    "differential": "tests/target40/l2_l3_kv.py checks store_c2_mxfp4 and store_window_fp8 against independently packed full pages, including padding. CPU differential only until the 950DT verifier passes. No CANN ABI claim."
+  }
+}

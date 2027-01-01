@@ -4,7 +4,9 @@
 
 **自主迭代**　[本地 Agent 交接指令](rsi/START.md)和[运行说明](rsi/README.md)可启动本地 Claude CLI 经 SSH 上板。默认任务从 [L2 Full → L3 Reuse 真实跨层计算](rsi/l2_l3.md)开始，扩展到 L0–39、跨卡通信、整步生成和吞吐对照。仓库尚未实现完整 40 层模型入口，开发检查点不能作为模型验收。
 
-**设备函数复用与 RSI v5**　[单入口源码](csrc/target40.asc)在 B64 下将 FlashMLA Decode 的 FP8 数据和列布局 scale 直接交给 DeepGEMM Wo。支持同一次启动内切换长路索引再算一次，检测事件和工作区重入。该诊断尚待 950DT 编译与实测。[设备接入说明](docs/DEVICE_REUSE.md)列出已改造的投影、打分、mHC、Gate、W4A8 对照。新增[原生 POD W4A4 路径和八卡差分](docs/POD_A4W4.md)，路由专家使用 MXFP4，保留 FP8 共享专家与 BF16 Gate。已通过 CPU 参考与主机布局检查，待上板并接入跨层主入口。[上游同步](docs/UPSTREAM_REUSE.md)后默认由控制器生成设备头并送至远端构建。
+**跨层设备候选与 RSI v6**　[实现与复现](docs/L23_DEVICE.md)覆盖 B64 的 C2 压缩、索引、分页写入、精确 TopK、跨层读取，以及两层 QKV、FlashMLA 和 Wo。L2 从主 Q-B 同时生成 32 个索引头，L3 使用相同的压缩页和选择。两个诊断入口各有一次外层启动。CPU 差分通过，尚待 950DT 合编、数值和 trace。L3 隐状态暂由外部提供。
+
+**设备函数复用**　[设备接入说明](docs/DEVICE_REUSE.md)列出已改造的投影、打分、mHC、Gate、W4A8 对照。新增[原生 POD W4A4 路径和八卡差分](docs/POD_A4W4.md)，路由专家使用 MXFP4，保留 FP8 共享专家与 BF16 Gate。已通过 CPU 参考与主机布局检查，待上板并接入跨层主入口。[上游同步](docs/UPSTREAM_REUSE.md)后默认由控制器生成设备头并送至远端构建。
 
 **设计与约束**　[设计复核与实验顺序](docs/MEGAKERNEL_REVIEW.md)给出高吞吐调度依据。R28 已提取[可复用设备函数](csrc/attention_device.hpp)。RSI 分三步验证 L2→L3，加入[物理核与缓冲依赖检查](rsi/mpmd.py)，分别记录可继续开发的版本和实测领先原生的版本。旧任务请按[迁移说明](rsi/README.md)切换。
 

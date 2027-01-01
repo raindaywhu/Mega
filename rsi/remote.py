@@ -174,6 +174,31 @@ def edge_check(d, device):
     return dict(status="EDGE_FAIL", detail=log[-2000:])
 
 
+def pair_check(d, device, stage):
+    args = [sys.executable, "-m", "rsi.l2_l3", str(device), "804", stage]
+    try:
+        rc, log = call(args, d, 180)
+    except TimeoutError:
+        return dict(status="NPU_TIMEOUT", detail=stage)
+    if rc < 0 or any(x in log.lower() for x in ("507011", "aicore timeout", "device task exception")):
+        return dict(status="NPU_RUNTIME_ERROR", detail=dict(stage=stage, error=log[-1500:]))
+    lines = [line for line in log.splitlines() if line.startswith("DEV_RESULT=")]
+    if not rc and len(lines) == 1:
+        try:
+            info = json.loads(lines[0].split("=", 1)[1])
+            if (
+                isinstance(info, dict)
+                and info.get("negative_control") is True
+                and info.get("cases") == 4
+                and isinstance(info.get("evidence"), dict)
+                and info["evidence"].get("stage") == stage
+            ):
+                return dict(status="EDGE_PASS", detail=info)
+        except ValueError:
+            pass
+    return dict(status="EDGE_FAIL", detail=dict(stage=stage, error=log[-2000:]))
+
+
 def preflight(req, d, root, stack):
     reports = {}
     path = d / "build/reuse/manifest.json"
@@ -199,6 +224,14 @@ def preflight(req, d, root, stack):
         return dict(status="DEVICE_BUSY", **report)
     os.environ["TASK_QUEUE_ENABLE"] = "0"
     result = edge_check(d, req["device"])
+    if result["status"] == "EDGE_PASS" and (d / "tests/target40/l2_l3_kv.py").is_file():
+        report["cross_layer"] = {}
+        report["flash_wo_b64"] = result["detail"]
+        for stage in ("l2_l3_kv", "l2_l3_attn"):
+            trial = pair_check(d, req["device"], stage)
+            report["cross_layer"][stage] = trial
+            if trial["status"] != "EDGE_PASS":
+                return dict(**trial, **report)
     return dict(**result, **report)
 
 
@@ -355,6 +388,7 @@ def execute(req):
                 "docs/UPSTREAM_REUSE.md",
                 "docs/DEVICE_REUSE.md",
                 "docs/POD_A4W4.md",
+                "docs/L23_DEVICE.md",
             )
             .decode()
             .splitlines()

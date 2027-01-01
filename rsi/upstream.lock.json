@@ -81,6 +81,7 @@
       "vllm/tests/ut/attention/test_dsa_v41_flashmla.py": "cac5527ce297ef7165f797264bd208d262e3a0cec39f61fb8b938241f6a922b7",
       "deepgemm/deep_gemm/include/deep_gemm/experimental/v41f_wv_o_proj.hpp": "569ab33112a6c9ad4a1a9544faaa9b23331e8d21c92a99f03e42add082c28c40",
       "deepgemm/deep_gemm/include/deep_gemm/experimental/v41f_qkv_lora.hpp": "cef934e500f8b1106d20d6f48d1489cb943959a7df1c070376fc50930a6ea496",
+      "deepgemm/deep_gemm/include/deep_gemm/bf16_gemm.hpp": "90fc37ac74d023d0f66b6421f09dbc8af2f5028edcd089b5538429daa2fc6d50",
       "deepgemm/deep_gemm/include/deep_gemm/fp8_gemm.hpp": "a72e3607bc0c3681e488014f72f0e45ebad45041111bc1a3efad5224749a35af",
       "deepgemm/tests/experimental/test_v41_flash.py": "d55cf7a46f9dc2399c01ceec80a6d7634be2f769b9400a972704fc3ee27dbcd9",
       "vllm/tests/ut/models/test_deepseek_v41_wo_b_mmrs.py": "b55b626776f9a3af428700631a6203c56cd8791524a6a7dde9cfd3ecfa4ae942",

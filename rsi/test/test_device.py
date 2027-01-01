@@ -138,7 +138,7 @@ def test_locked_extraction_and_layout(package, tmp_path):
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["pins"] == upstream.PINS
     assert (
-        sum(i["adapted"] for i in manifest["entries"].values() if not i["source"].startswith("pod/")) == 9
+        sum(i["adapted"] for i in manifest["entries"].values() if not i["source"].startswith("pod/")) == 10
     )
     for path, entry in manifest["entries"].items():
         text = (out / path).read_text()
@@ -151,17 +151,7 @@ def test_locked_extraction_and_layout(package, tmp_path):
         device.stage(package, out, False)
 
 
-def test_actual_host_launch_abi(package, tmp_path):
-    # Parse real host descriptors from the selected upstream headers. Mock only
-    # the runtime and launch syntax. No pretending g++ can compile device code.
-    out = tmp_path / "reuse"
-    device.stage(package, out, False)
-    (tmp_path / "acl").mkdir()
-    (tmp_path / "acl/acl_base_rt.h").write_text("using aclrtStream=void*;")
-    src = (ROOT / "csrc/target40.asc").read_text()
-    assert src.count("<<<") == 1
-    body = src[src.index('extern "C"') :].replace("<<<32, 0, stream>>>", "")
-    shim = r"""
+HOST_SHIM = r"""
 #define FLASH_MLA_IS_BUILD_ON_ASCEND
 #include "ascend_kernels/prefill/sparse/kernel.h"
 #include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
@@ -185,6 +175,19 @@ void decode_edge(Flash::Params p, Flash::AuxParams a, Wo w, unsigned passes) {
 }
 }
 """
+
+
+def test_actual_host_launch_abi(package, tmp_path):
+    # Parse real host descriptors from the selected upstream headers. Mock only
+    # the runtime and launch syntax. No pretending g++ can compile device code.
+    out = tmp_path / "reuse"
+    device.stage(package, out, False)
+    (tmp_path / "acl").mkdir()
+    (tmp_path / "acl/acl_base_rt.h").write_text("using aclrtStream=void*;")
+    src = (ROOT / "csrc/target40.asc").read_text()
+    assert src.count("<<<") == 1
+    body = src[src.index('extern "C"') :].replace("<<<32, 0, stream>>>", "")
+    shim = HOST_SHIM
     main = r"""
 int main() {
     alignas(32) unsigned char storage[20][32];
@@ -197,10 +200,190 @@ int main() {
     assert(mega_flash_wo_b64(v,20,1,nullptr)!=0);
 }
 """
-    (tmp_path / "abi.cpp").write_text(shim + body + main)
+    (tmp_path / "abi.cpp").write_text(
+        shim + (ROOT / "csrc/target40/flash_bind.hpp").read_text() + body + main
+    )
     subprocess.run(
         ["g++", "-std=c++20", "-I.", "-Ireuse/include", "-Ireuse/flash/csrc", "abi.cpp", "-o", "abi"],
         cwd=tmp_path,
         check=True,
     )
     subprocess.run([str(tmp_path / "abi")], check=True)
+
+
+def test_pair_host_abi(package, tmp_path):
+    device.stage(package, tmp_path / "reuse", False)
+    (tmp_path / "acl").mkdir()
+    (tmp_path / "acl/acl_base_rt.h").write_text("using aclrtStream=void*;")
+    folder = ROOT / "csrc/target40"
+    args = (folder / "index_score.hpp").read_text()
+    score = args[args.index("struct ScoreArgs") : args.index("template<bool")]
+    common = """
+#define __NPU_HOST__
+#include <cstdint>
+using bfloat16_t=uint16_t;
+using float8_e4m3_t=uint8_t;
+"""
+    code = common + HOST_SHIM + "\nnamespace mega::v41 {\n" + score + "}\n"
+    code += '#include "target40/flash_bind.hpp"\n'
+    c2 = (folder / "c2.hpp").read_text()
+    code += "namespace mega::v41 {\n" + c2[c2.index("struct C2Args") : c2.index("__aicore__")] + "}\n"
+    code += (ROOT / "tests/host/kv_abi.cpp").read_text()
+    for entry, inc in (("kv", "index_score"), ("attention", "projections")):
+        src = (folder / f"{entry}_entry.hpp").read_text()
+        assert src.count("<<<") == 1
+        code += (
+            src.replace('#include "c2.hpp"', "")
+            .replace(f'#include "{inc}.hpp"', "")
+            .replace("<<<32,0,stream>>>", "")
+        )
+    code += r"""
+int main() {
+    using namespace mega::v41;
+    // Give each tensor whose layer offset is computed enough address space.
+    // These are untouched BSS objects, with no board memory impersonation.
+    alignas(32) static unsigned char storage[58][32];
+    alignas(32) static unsigned char backing[17][48*1024*1024];
+    void* t[28]; void* z[30]; uint64_t mirror[28];
+    for(int i=0;i<28;i++) t[i]=storage[i];
+    for(int i=0;i<30;i++) z[i]=storage[28+i];
+    int row=0;
+    for(int id : {0,1,2,3,4,5,6,7,14,15,20,21,22,23,26}) z[id]=backing[row++];
+    t[kv::SWA_IDX]=backing[row++];
+    assert(mega_kv_pair(t,28,mirror,10,18560,4416,67840,768,1e-6,nullptr)==0);
+    assert(total==5);
+    total=0;
+    assert(mega_attention_pair(t,28,mirror,10,18560,4416,67840,768,z,30,nullptr)==0);
+    int expected[]={10,8,9,2,3,4,5,1,6,7,5};
+    assert(total==11 && layer==2);
+    for(int i=0;i<total;i++) assert(calls[i]==expected[i]);
+    for(int l=0;l<2;l++) {
+        assert(q[l].q==z[11] && p[l].q==q[l].q && q[l].cache==t[kv::SWA]);
+        assert(q[l].cache_page_stride_bytes==67840 && p[l].stride_kv_block==67840);
+        assert(p[l].extra_indices==t[kv::MAPPED] && p[l].extra_topk_length==t[kv::USED]);
+        assert(p[l].extra_kv==t[kv::LONG_KV] && p[l].extra_num_blocks==640);
+        assert(p[l].indices==static_cast<int*>(z[14])+l*8192);
+        assert(p[l].attn_sink==static_cast<float*>(z[15])+l*64);
+        assert(w[l].y==static_cast<bf16*>(z[26])+l*64*5120);
+        assert(q[l].wb==static_cast<uint8_t*>(z[4])+l*36864*1280);
+        assert(p[l].stride_q_b==(l ? 32768 : 36864));
+    }
+    assert(mega_attention_pair(t,27,mirror,10,18560,4416,67840,768,z,30,nullptr)!=0);
+    assert(mega_attention_pair(t,28,mirror,10,18560,4416,67840,512,z,30,nullptr)!=0);
+}
+"""
+    (tmp_path / "pair.cpp").write_text(code)
+    subprocess.run(
+        [
+            "g++",
+            "-std=c++20",
+            "-I.",
+            "-Ireuse/include",
+            "-Ireuse/flash/csrc",
+            f"-I{ROOT}/csrc",
+            f"-I{folder}",
+            "pair.cpp",
+            "-o",
+            "pair",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run([str(tmp_path / "pair")], cwd=tmp_path, check=True)
+
+
+def test_cross_layer_preflight_stops_on_fault(tmp_path, monkeypatch):
+    from rsi import remote
+
+    (tmp_path / "build").mkdir()
+    (tmp_path / "tests/target40").mkdir(parents=True)
+    (tmp_path / "tests/target40/l2_l3_kv.py").touch()
+    monkeypatch.setattr(remote, "device_lock", lambda *_: True)
+    monkeypatch.setattr(remote, "inventory", lambda: {})
+    monkeypatch.setattr(
+        remote, "edge_check", lambda *_: dict(status="EDGE_PASS", detail={"cases": [1, 2, 3]})
+    )
+    seen = []
+
+    def fake(args, cwd, timeout, **kwargs):
+        if "-m" not in args:
+            (cwd / "build/target40.so").write_bytes(b"fixture")
+            return 0, ""
+        assert args[1:5] == ["-m", "rsi.l2_l3", "5", "804"]
+        seen.append(args[-1])
+        if len(seen) == 2:
+            return 1, "device task exception"
+        return 0, "DEV_RESULT=" + json.dumps(
+            dict(cases=4, negative_control=True, evidence={"stage": args[-1]})
+        )
+
+    monkeypatch.setattr(remote, "call", fake)
+    with contextlib.ExitStack() as stack:
+        r = remote.preflight({"device": 5}, tmp_path, tmp_path, stack)
+    assert r["status"] == "NPU_RUNTIME_ERROR"
+    assert seen == ["l2_l3_kv", "l2_l3_attn"]
+    assert r["cross_layer"]["l2_l3_kv"]["status"] == "EDGE_PASS"
+    assert not r["model_verified"] and not r["trace_verified"]
+
+
+def test_real_deepgemm_partition(package, tmp_path):
+    """Run the pinned scheduler's actual C++ iteration with host intrinsics."""
+    import ctypes as ct
+
+    import torch
+
+    from mega.target40.kv import score_partition
+
+    device.stage(package, tmp_path / "reuse", False)
+    (tmp_path / "deep_gemm").mkdir()
+    (tmp_path / "deep_gemm/ascend.hpp").write_text("""
+#include <algorithm>
+#include <cstdint>
+using std::min;
+#define __aicore__
+#define __host_aicore__
+#define __gm__
+constexpr uint32_t ceil_div(uint32_t n, uint32_t d) {return (n+d-1)/d;}
+""")
+    (tmp_path / "walk.cpp").write_text("""
+#include <deep_gemm/scheduler/paged_mqa_logits.hpp>
+extern "C" int walk(uint32_t *n,uint32_t *meta,int *owners){
+    uint32_t ids[64];
+    for(unsigned i=0;i<64;i++) ids[i]=i;
+    for(int core=0;core<32;core++){
+        deep_gemm::PagedMQALogitsScheduler<16,512,64,32> s(core,64,n,ids,meta,nullptr,0,0);
+        uint32_t q,offset,splits;
+        while(s.next_q_block(q,offset,splits)){
+            unsigned row=s.get_q_base(q);
+            for(unsigned k=0;k<splits;k++){
+                unsigned col=s.get_kv_token_offset(offset,k);
+                if(row>=64 || col>=n[row] || col%512 || col>=524288) return 1;
+                auto& slot=owners[row*1024+col/512];
+                if(slot!=-1) return 2;
+                slot=core;
+            }
+        }
+    }
+    return 0;
+}
+""")
+    subprocess.run(
+        ["g++", "-std=c++20", "-I.", "-Ireuse/include", "-shared", "-fPIC", "walk.cpp", "-o", "walk.so"],
+        cwd=tmp_path,
+        check=True,
+    )
+    walk = ct.CDLL(str(tmp_path / "walk.so")).walk
+    walk.argtypes = [ct.c_void_p] * 3
+    for lengths in [
+        [0] * 64,
+        [0, 1, 512, 513, 131072, 524288, 0, 127] * 8,
+        [524288] + [1] * 63,
+        [0] * 63 + [7],
+    ]:
+        n = torch.tensor(lengths, dtype=torch.int32)
+        meta = score_partition(n)
+        owners = torch.full((64, 1024), -1, dtype=torch.int32)
+        assert walk(n.data_ptr(), meta.data_ptr(), owners.data_ptr()) == 0
+        assert torch.equal(owners >= 0, torch.arange(1024) * 512 < n[:, None])
+        count = owners[owners >= 0].bincount(minlength=32)
+        assert count.max() - count.min() <= 1

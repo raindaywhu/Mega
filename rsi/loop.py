@@ -629,7 +629,9 @@ def run(a, m):
                 if not s.get("preflight") or not path.is_file():
                     s["pending"] = {"gate": "preflight", "sha": s["device_sha"], "round": s["round"]}
                     save("BUILDING_DEVICE_STAGES")
-                    report = remote(a, m, "preflight", a.device, timeout=240 * (len(stages.PROBES) + 2))
+                    report = remote(
+                        a, m, "preflight", a.device, timeout=240 * (len(stages.PROBES) + 2) + 400
+                    )
                     write(path, report)
                     s["pending"] = None
                     if report["status"] in BLOCK:
@@ -682,7 +684,7 @@ def run(a, m):
                 ctx += (
                     "\n先读 device-preflight.json。首轮状态 "
                     + s["preflight"]
-                    + "。先修本关合编错误，再做数值。"
+                    + "。先修本关合编错误，再做数值。读 docs/L23_DEVICE.md。预检不晋级，保留两个单启动入口，独立测试加强输入与负控。"
                 )
             save("PLANNING")
             index = base.get("upstream/INDEX.md", "")
@@ -921,7 +923,7 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run-pod-v5")
+    parser.add_argument("--state", type=Path, default=HERE / "run-l23-v6")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
     parser.add_argument(
         "--upstream", type=Path, default=upstream.DEFAULT, help="verified upstream.py sync cache"

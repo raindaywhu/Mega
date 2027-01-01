@@ -9,4 +9,8 @@ using QKV = deep_gemm::experimental::QKVLoRAArgs;
 __aicore__ inline void qkv_b64(const QKV& args) {
     deep_gemm::experimental::v41f_qkv_lora_kernel_stage<32768, 64, true>(args);
 }
+// Full layer. The same Q-A result feeds the main and index Q-B weights.
+__aicore__ inline void qkv_index_b64(const QKV& args) {
+    deep_gemm::experimental::v41f_qkv_lora_kernel_stage<36864, 64, true>(args);
+}
 } // namespace mega::v41
