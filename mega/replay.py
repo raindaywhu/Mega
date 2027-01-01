@@ -8,29 +8,7 @@ The resulting page order and byte volume are unsuitable for performance tests.
 import torch
 
 from .attention import DIM, TILE
-
-
-def unpack_rows(payload):
-    """CPU, little-endian MXFP4 E2M1 G16 or E4M3FN G32 + trailing BF16 scales."""
-    if payload.device.type != "cpu" or payload.dtype != torch.uint8 or payload.ndim != 2:
-        raise ValueError("need a CPU uint8 row matrix")
-    if payload.shape[1] == 320:
-        packed = payload[:, :256]
-        codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1)
-        lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
-        values = lut[(codes & 7).long()].masked_fill(codes == 8, 0.0)
-        values = torch.where(codes >= 8, -values, values)
-        size, group = 256, 16
-    elif payload.shape[1] == 544:
-        values = payload[:, :512].contiguous().view(torch.float8_e4m3fn).float()
-        size, group = 512, 32
-    else:
-        raise ValueError("unsupported payload width")
-    scale = payload[:, size:].contiguous().view(torch.bfloat16).float()
-    decoded = (values * scale.repeat_interleave(group, dim=1)).bfloat16()
-    if not torch.isfinite(decoded).all() or (scale < 0).any():
-        raise ValueError("invalid payload or scale")
-    return decoded
+from .quant import unpack_rows
 
 
 def _logical(indices, lengths, t):

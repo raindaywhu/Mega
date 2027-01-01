@@ -264,6 +264,30 @@ def test_packed_row_formats():
         unpack_rows(fp8[:, :512])
 
 
+def test_packed_page_roundtrip_matches_bf16_kernel():
+    from mega import PagedAttention
+    from mega.attention import DIM, dense_reference, materialize
+    from mega.quant import dequant_pages, materialize_packed, quantize_rows
+    from mega.verify import synthetic
+
+    args = synthetic(1, 8, 64, 5)
+    c, w, slots, sink = (args[k] for k in ("compressed", "swa", "slots", "sink"))
+
+    def pack(x, width):
+        return quantize_rows(x.reshape(-1, DIM), width).view(*x.shape[:2], 1, width)
+
+    pc, pw = pack(c, 320), pack(w, 544)
+    dc, dw = dequant_pages(pc, 320), dequant_pages(pw, 544)
+    kv, valid = materialize_packed(pc, pw, slots)
+    ref_kv, ref_valid = materialize(dc, dw, slots)
+    assert torch.equal(kv, ref_kv) and torch.equal(valid, ref_valid)
+    got = PagedAttention(args["q"], dc, dw, slots, sink, host_test=True, group_heads=8).enqueue(
+        "serial"
+    )
+    gold = dense_reference(args["q"], kv, valid, sink, args["scale"])
+    assert torch.allclose(got, gold, atol=0.01, rtol=0.01)
+
+
 def test_qsmla_capture_replay():
     from types import SimpleNamespace
 
