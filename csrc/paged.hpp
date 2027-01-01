@@ -59,18 +59,24 @@ template<unsigned Depth>
 __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* window,
                                   __gm__ bfloat16_t* zero, __gm__ int32_t* slots,
                                   unsigned cmp_rows, unsigned win_rows, unsigned count) {
-    auto* ids = BUF(__ubuf__, int32_t, 0);
     constexpr unsigned Half = N / 2;
     constexpr unsigned Row0 = 1024, Row1 = Row0 + Half*D*2;
     constexpr unsigned Nz = Row1 + Half*D*2;
-    static_assert(Nz + Half*D*2 <= 220*1024);
-    for (unsigned i=0; i<count; ++i) {
+    constexpr unsigned IdTiles = 64, IdBase = 197632;
+    static_assert(Nz + Half*D*2 <= IdBase);
+    static_assert(IdBase + IdTiles*N*4 <= 250*1024);
+    auto* ids = BUF(__ubuf__, int32_t, IdBase);
+    unsigned chunk = 0;
+    for (; chunk<count; chunk+=IdTiles) {
+      const unsigned n = count-chunk > IdTiles ? IdTiles : count-chunk;
+      asc_copy_gm2ub_align(ids, slots+static_cast<uint64_t>(chunk)*N, n*N*sizeof(int32_t));
+      FENCE(PIPE_MTE2, PIPE_S);
+      for (unsigned i=chunk; i<chunk+n; ++i) {
         const unsigned buf = i % Depth;
         if (i>=Depth) ring_event<false,false>(buf);
         auto* bank = i==1 ? window : cmp;
         const unsigned bound = i==1 ? win_rows : cmp_rows;
-        asc_copy_gm2ub_align(ids, slots+i*N, N*sizeof(int32_t));
-        FENCE(PIPE_MTE2, PIPE_S);
+        const unsigned idoff = (i-chunk)*N;
         for (unsigned h=0; h<2; ++h) {
             const unsigned rowbase = h ? Row1 : Row0;
             const unsigned base = h*Half;
@@ -78,7 +84,7 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
                 if (i>0) asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
                 auto* rows = BUF(__ubuf__, bfloat16_t, rowbase);
                 for (unsigned j=0; j<Half; ++j) {
-                    const unsigned id = static_cast<unsigned>(ids[base+j]);
+                    const unsigned id = static_cast<unsigned>(ids[idoff+base+j]);
                     auto* src = id<bound ? bank+static_cast<uint64_t>(id)*D : zero;
                     asc_copy_gm2ub_align(rows+j*D, src, D*2);
                 }
@@ -92,15 +98,11 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
                 }
                 asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID2);
                 asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                asc_copy_ub2l1(BUF(__cbuf__,void,L1KV+buf*KV_BYTES),
-                               BUF(__ubuf__,void,Nz), D/16, Half, 0, N-Half);
-                asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
             } else {
                 if (i>0) asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
                 auto* rows = BUF(__ubuf__, bfloat16_t, rowbase);
                 for (unsigned j=0; j<Half; ++j) {
-                    const unsigned id = static_cast<unsigned>(ids[base+j]);
+                    const unsigned id = static_cast<unsigned>(ids[idoff+base+j]);
                     auto* src = id<bound ? bank+static_cast<uint64_t>(id)*D : zero;
                     asc_copy_gm2ub_align(rows+j*D, src, D*2);
                 }
@@ -112,7 +114,12 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
                 asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
             }
         }
+        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_copy_ub2l1(BUF(__cbuf__,void,L1KV+buf*KV_BYTES),
+                       BUF(__ubuf__,void,Nz), D/16, Half, 0, N-Half);
+        asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
         ring_event<true,false>(buf);
+      }
     }
     asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
     asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
