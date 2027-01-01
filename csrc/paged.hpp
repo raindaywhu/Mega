@@ -90,7 +90,8 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
 }
 
 template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
-__aicore__ inline void score_tile(unsigned tile,unsigned) {
+__aicore__ inline void score_tile(unsigned tile,unsigned count) {
+    if (tile>=count) return;
     const unsigned buf = tile%Depth;
     ring_event<false,true>(buf);
     qk_math<0,Slot,1+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),Slot*P_SCORE_BYTES);
@@ -98,6 +99,7 @@ __aicore__ inline void score_tile(unsigned tile,unsigned) {
 
 template<unsigned Slot, unsigned Depth, unsigned Rows, bool Ping>
 __aicore__ inline void value_tile(unsigned tile,unsigned count) {
+    if (tile>=count) return;
     const unsigned buf = tile%Depth;
     pv_math<0,Slot,3+Slot,5+Slot,Rows,Ping>(BUF(__cbuf__, bfloat16_t, L1KV+buf*KV_BYTES),
                                  V_RESULT+Slot*Rows*D*4);
@@ -117,15 +119,62 @@ __simd_vf__ inline void slot_mask(__ubuf__ int32_t* ids,__ubuf__ float* valid,in
     }
 }
 
+__aicore__ inline unsigned tail_bound(unsigned tile, unsigned cmp_rows, unsigned win_rows) {
+    return tile == 1 ? win_rows : cmp_rows;
+}
+__aicore__ inline bool live_gm(__gm__ int32_t* selected, unsigned tile, unsigned bound) {
+    auto* row = selected + static_cast<uint64_t>(tile) * N;
+    for (unsigned j = 0; j < N; ++j) {
+        const int32_t id = row[j];
+        if (id >= 0 && static_cast<unsigned>(id) < bound) return true;
+    }
+    return false;
+}
+__simd_vf__ inline void live_vec(__ubuf__ int32_t* ids, __ubuf__ float* out, int32_t size) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t end = asc_duplicate_scalar(size, all);
+    vector_int32_t low = asc_duplicate_scalar(int32_t(-1), all);
+    vector_float one = asc_duplicate_scalar(1.f, all), zero = asc_duplicate_scalar(0.f, all);
+    vector_float any = zero;
+    for (uint16_t j = 0; j < N; j += VEC) {
+        vector_int32_t x = asc_loadalign(ids + j);
+        vector_float live = asc_select(one, zero, asc_lt(low, x, all));
+        live = asc_select(live, zero, asc_lt(x, end, all));
+        any = asc_max(any, live, all);
+    }
+    asc_storealign(out, any, all);
+}
+
+template<unsigned Rows>
+__simd_vf__ inline void finalize_empty(__ubuf__ float* state, __ubuf__ float* sinks) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    for (uint16_t h = 0; h < Rows; ++h) {
+        auto* old = state + Rows*D + h*STAT;
+        vector_float m = asc_loadalign_brc_elem(old);
+        vector_float z = asc_loadalign_brc_elem(old + 8);
+        vector_float sink = asc_loadalign_brc_elem(sinks + h);
+        vector_float high = asc_max(m, sink, all);
+        vector_float a = asc_exp(asc_sub(m, high, all), all);
+        vector_float zn = asc_add(asc_mul(a, z, all), asc_exp(asc_sub(sink, high, all), all), all);
+        a = asc_div(a, zn, all);
+        for (uint16_t col = 0; col < D; col += VEC) {
+            const unsigned off = h*D + col;
+            asc_storealign(state + off, asc_mul(a, asc_loadalign(state + off), all), all);
+        }
+    }
+}
+
 template<unsigned Rows>
 struct VectorContext {
     __gm__ int32_t* ids;
     unsigned cmp_rows;
     unsigned win_rows;
     float scale;
+    unsigned active;
 
     template<unsigned Slot>
     __aicore__ inline void normalize(unsigned tile,unsigned) {
+        if (tile>=active) return;
         constexpr unsigned M = Rows < 16 ? 16 : Rows;
         auto* idx=BUF(__ubuf__,int32_t,V_MASK+512);
         auto* mask=BUF(__ubuf__,float,V_MASK);
@@ -152,6 +201,11 @@ struct VectorContext {
         auto* stats=BUF(__ubuf__,float,V_STATS+Slot*P_STAT_BYTES);
         auto* state=BUF(__ubuf__,float,V_STATE);
         auto* sink=BUF(__ubuf__,float,V_SINK);
+        if (tile>=active) {
+            finalize_empty<Rows>(state,sink);
+            asc_sync_pipe(PIPE_V);
+            return;
+        }
         asc_sync_intra_wait(PIPE_V,5+Slot);
         if (!tile) merge<true,false,Rows>(state,value,stats,sink);
         else if (tile+1==count) merge<false,true,Rows>(state,value,stats,sink);
@@ -188,18 +242,43 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
     const unsigned grid=static_cast<unsigned>(block_num);
     for (unsigned team=static_cast<unsigned>(block_idx); team<teams; team+=grid) {
         auto* selected=slots+static_cast<uint64_t>(team/groups)*count*N;
+        const unsigned tail=count-1;
+        const unsigned bound=tail_bound(tail,cmp_rows,win_rows);
         if ASC_IS_AIC {
+#ifdef MEGA_HOST_TEST
+            const bool tail_live=live_gm(selected,tail,bound);
+#else
+            asc_sync_intra_wait(PIPE_S,0);
+            const bool tail_live=out[static_cast<uint64_t>(team)*Rows*D]!=0.f;
+#endif
+            const unsigned active=tail_live ? count : count-1;
             load_nz(BUF(__cbuf__,bfloat16_t,0),q+team*Rows*D,Rows,Rows < 16 ? 16 : Rows);
             FENCE(PIPE_MTE2,PIPE_MTE1);
-            for (unsigned i=0; i<count; i+=2) {
-                Plan::template issue<Rows>(i,count);
+            for (unsigned i=0; i<active; i+=2) {
+                Plan::template issue<Rows>(i,active);
                 if constexpr (Plan::drain) asc_sync_intra_wait(PIPE_MTE1,DONE_PAIR);
             }
         }
         if ASC_IS_AIV {
             if (asc_get_sub_block_id()==0) {
-                VectorContext<Rows> v{selected,cmp_rows,win_rows,scale};
                 asc_copy_gm2ub_align(BUF(__ubuf__,float,V_SINK),sink+(team%groups)*Rows,Rows*4);
+#ifdef MEGA_HOST_TEST
+                const bool tail_live=live_gm(selected,tail,bound);
+#else
+                auto* idx=BUF(__ubuf__,int32_t,V_MASK+512);
+                auto* flag=BUF(__ubuf__,float,V_MASK);
+                asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
+                FENCE(PIPE_MTE2,PIPE_V);
+                live_vec(idx,flag,static_cast<int32_t>(bound));
+                FENCE(PIPE_V,PIPE_S);
+                const bool tail_live=flag[0]>0.f;
+                flag[0]=tail_live ? 1.f : 0.f;
+                FENCE(PIPE_S,PIPE_MTE3);
+                asc_copy_ub2gm_align(out+static_cast<uint64_t>(team)*Rows*D,flag,32);
+                asc_sync_intra_arrive(PIPE_MTE3,0);
+#endif
+                const unsigned active=tail_live ? count : count-1;
+                VectorContext<Rows> v{selected,cmp_rows,win_rows,scale,active};
                 for (unsigned i=0; i<count; i+=2) {
                     Plan::consume(v,i,count);
                     if constexpr (Plan::drain) {
@@ -210,7 +289,19 @@ __global__ __mix__(1,2) __schedmode__(1) void paged(
                 FENCE(PIPE_V,PIPE_MTE3);
                 asc_copy_ub2gm_align(out+team*Rows*D,BUF(__ubuf__,float,V_STATE),Rows*D*4);
             } else {
-                stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,count);
+#ifdef MEGA_HOST_TEST
+                const bool tail_live=live_gm(selected,tail,bound);
+#else
+                auto* idx=BUF(__ubuf__,int32_t,0);
+                auto* flag=BUF(__ubuf__,float,512);
+                asc_copy_gm2ub_align(idx,selected+static_cast<uint64_t>(tail)*N,N*sizeof(int32_t));
+                FENCE(PIPE_MTE2,PIPE_V);
+                live_vec(idx,flag,static_cast<int32_t>(bound));
+                FENCE(PIPE_V,PIPE_S);
+                const bool tail_live=flag[0]>0.f;
+#endif
+                const unsigned active=tail_live ? count : count-1;
+                stage_pages<Plan::depth>(cmp,win,zero,selected,cmp_rows,win_rows,active);
             }
         }
         team_boundary();
