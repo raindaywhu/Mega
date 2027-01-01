@@ -312,10 +312,11 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
                                           unsigned cmp_rows, unsigned win_rows, unsigned count,
                                           unsigned cmp_width, unsigned win_width) {
     constexpr unsigned Half = N / 2;
-    constexpr unsigned Packed = 0, Rows = 100352;
+    constexpr unsigned Packed = 0, Rows = 100352, Nz = 165888;
     constexpr unsigned IdTiles = 8, IdBase = 231424;
     static_assert(Packed + Half * 544 <= Rows);
-    static_assert(Rows + Half * D * 2 <= IdBase);
+    static_assert(Rows + Half * D * 2 <= Nz);
+    static_assert(Nz + Half * D * 2 <= IdBase);
     static_assert(IdBase + IdTiles * N * 4 <= 253952);
     auto* ids = BUF(__ubuf__, int32_t, IdBase);
     unsigned chunk = 0;
@@ -348,18 +349,31 @@ __aicore__ inline void stage_pages_packed(__gm__ uint8_t* cmp, __gm__ uint8_t* w
                 else
                     decode_fp4_rows_vf(reinterpret_cast<__ubuf__ fp4x2_e2m1_t*>(packed), rows);
                 asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID2);
-                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                for (unsigned b = 0; b < D / 16; ++b)
-                    asc_copy_ub2l1(BUF(__cbuf__, void, L1KV + buf * KV_BYTES + b * N * 32 + base * 32),
-                                   BUF(__ubuf__, void, Rows + b * 32), Half, 1, D / 16 - 1, 0);
-                asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
-                asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                if (h == 0) {
+                    if (i > 0) asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID1);
+                    for (unsigned b = 0; b < D / 16; ++b)
+                        asc_copy_ub2ub(BUF(__ubuf__, void, Nz + b * Half * 32),
+                                       BUF(__ubuf__, void, Rows + b * 32), Half, 1, D / 16 - 1, 0);
+                    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    asc_copy_ub2l1(BUF(__cbuf__, void, L1KV + buf * KV_BYTES),
+                                   BUF(__ubuf__, void, Nz), D / 16, Half, 0, N - Half);
+                    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID1);
+                } else {
+                    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    for (unsigned b = 0; b < D / 16; ++b)
+                        asc_copy_ub2l1(BUF(__cbuf__, void, L1KV + buf * KV_BYTES + b * N * 32 + base * 32),
+                                       BUF(__ubuf__, void, Rows + b * 32), Half, 1, D / 16 - 1, 0);
+                    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                }
             }
             ring_event<true, false>(buf);
         }
     }
     asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
+    if (count > 0) asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID1);
 }
 #endif
 
