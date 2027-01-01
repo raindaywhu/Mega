@@ -39,6 +39,20 @@ def main():
         print(f"width {width} bit_equal={torch.equal(got, ref)} maxdiff={diff}")
         if not torch.equal(got, ref):
             raise AssertionError(f"width {width} mismatch")
+    lib.quant_decode_nz_launch.restype = ctypes.c_int
+    lib.quant_decode_nz_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+    for width in (320, 544):
+        payload = quantize_rows(values, width)
+        ref = unpack_rows(payload)
+        expected = ref.view(rows, 32, 16).permute(1, 0, 2).contiguous()
+        src = payload.npu()
+        dst = torch.empty((32, rows, 16), dtype=torch.uint16, device="npu")
+        assert lib.quant_decode_nz_launch(src.data_ptr(), dst.data_ptr(), rows, width, stream) == 0
+        torch.npu.synchronize()
+        got = dst.cpu().view(torch.bfloat16)
+        print(f"vector NZ width {width} bit_equal={torch.equal(got, expected)} maxdiff={(got.float()-expected.float()).abs().max().item()}")
+        if not torch.equal(got, expected):
+            raise AssertionError(f"vector NZ width {width} mismatch")
     lib.quant_decode_fp4_vec_launch.restype = ctypes.c_int
     lib.quant_decode_fp4_vec_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p]
     payload = quantize_rows(values, 320)
