@@ -83,10 +83,18 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
             if (h==0) {
                 if (i>0) asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
                 auto* rows = BUF(__ubuf__, bfloat16_t, rowbase);
-                for (unsigned j=0; j<Half; ++j) {
-                    const unsigned id = static_cast<unsigned>(ids[idoff+base+j]);
-                    auto* src = id<bound ? bank+static_cast<uint64_t>(id)*D : zero;
-                    asc_copy_gm2ub_align(rows+j*D, src, D*2);
+                for (unsigned j=0; j<Half; j+=2) {
+                    const unsigned id0 = static_cast<unsigned>(ids[idoff+base+j]);
+                    const unsigned id1 = static_cast<unsigned>(ids[idoff+base+j+1]);
+                    const bool c0 = id0 < bound, c1 = id1 < bound;
+                    auto* s0 = c0 ? bank+static_cast<uint64_t>(id0)*D : zero;
+                    auto* s1 = c1 ? bank+static_cast<uint64_t>(id1)*D : zero;
+                    if (c0 && c1 && id1 == id0+1) {
+                        asc_copy_gm2ub_align(rows+j*D, s0, 2*D*2);
+                    } else {
+                        asc_copy_gm2ub_align(rows+j*D, s0, D*2);
+                        asc_copy_gm2ub_align(rows+(j+1)*D, s1, D*2);
+                    }
                 }
                 asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -101,10 +109,18 @@ __aicore__ inline void stage_pages(__gm__ bfloat16_t* cmp, __gm__ bfloat16_t* wi
             } else {
                 if (i>0) asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
                 auto* rows = BUF(__ubuf__, bfloat16_t, rowbase);
-                for (unsigned j=0; j<Half; ++j) {
-                    const unsigned id = static_cast<unsigned>(ids[idoff+base+j]);
-                    auto* src = id<bound ? bank+static_cast<uint64_t>(id)*D : zero;
-                    asc_copy_gm2ub_align(rows+j*D, src, D*2);
+                for (unsigned j=0; j<Half; j+=2) {
+                    const unsigned id0 = static_cast<unsigned>(ids[idoff+base+j]);
+                    const unsigned id1 = static_cast<unsigned>(ids[idoff+base+j+1]);
+                    const bool c0 = id0 < bound, c1 = id1 < bound;
+                    auto* s0 = c0 ? bank+static_cast<uint64_t>(id0)*D : zero;
+                    auto* s1 = c1 ? bank+static_cast<uint64_t>(id1)*D : zero;
+                    if (c0 && c1 && id1 == id0+1) {
+                        asc_copy_gm2ub_align(rows+j*D, s0, 2*D*2);
+                    } else {
+                        asc_copy_gm2ub_align(rows+j*D, s0, D*2);
+                        asc_copy_gm2ub_align(rows+(j+1)*D, s1, D*2);
+                    }
                 }
                 asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID1);
                 asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID1);
