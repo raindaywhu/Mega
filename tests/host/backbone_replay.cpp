@@ -10,14 +10,17 @@ extern "C" void replay40(uintptr_t* data,unsigned cols,unsigned r,uint32_t* pack
     int captures=cols==128 ? 40 : 0;
     if (MEGA_V9_SYNC==0) assert(joins==319-MEGA_V9_AHEAD+captures);
     else {
-        assert(joins==80+(MEGA_V9_SYNC<3 ? 40 : 0)+captures);
-        assert(scope[v9::Vector]==102-2*MEGA_V9_AHEAD+(MEGA_V9_SYNC==1 ? 40 : 0));
-        assert(scope[v9::Cube]==40 && scope[v9::Team]==16+MEGA_V9_AHEAD);
+        assert(joins==80-40*bool(MEGA_V10_Q)-40*bool(MEGA_V10_W)+(MEGA_V9_SYNC<3 ? 40 : 0)+captures);
+        assert(scope[v9::Heads]==32*bool(MEGA_V10_Q) && scope[v9::Scales]==40*bool(MEGA_V10_W));
+        assert(scope[v9::InputRows]==39*(MEGA_V10_HC==2));
+        assert(scope[v9::OutputCols]==40*bool(MEGA_V10_HC));
+        assert(scope[v9::Vector]==102+8*bool(MEGA_V10_Q)-39*(MEGA_V10_HC==2)-2*MEGA_V9_AHEAD+(MEGA_V9_SYNC==1 ? 40 : 0));
+        assert(scope[v9::Cube]==40*(!MEGA_V10_HC) && scope[v9::Team]==16+MEGA_V9_AHEAD);
         assert(scope[v9::Ticket]==(MEGA_V9_SYNC>=2 ? 40 : 0));
         assert(scope[v9::LocalRelease]==(MEGA_V9_SYNC==3 ? 40 : 0) && scope[v9::Tail]==1);
     }
     for (unsigned g=0;g<32;++g)
-        for (unsigned i=0;i<2;++i) assert(v9::flash_row(g,i)==g+32*i);
+        for (unsigned i=0;i<2;++i) assert(v9::flash_row(g,i)==((MEGA_V10_Q||MEGA_V10_W) ? 2*g+i : g+32*i));
     int refresh=0;
     for(int l=0;l<40;l++) {
         if (full::indexed(l)) refresh=l;

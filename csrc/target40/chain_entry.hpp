@@ -12,7 +12,11 @@ __aicore__ inline void run_expert(const ExpertLayer& e,ResidualState state,uintp
                                   __gm__ uint32_t* ready=nullptr,unsigned epoch=0) {
     Gate gate{};
     const auto hc=expert_args(e,state,wo,gate);
+#if MEGA_V10_HC
+    hc_expert_b64(hc,ready,epoch);
+#else
     hc_expert_b64(hc);
+#endif
 #ifdef MEGA_BACKBONE
     if (ready) {
         if constexpr (MEGA_V9_SYNC>=2) {

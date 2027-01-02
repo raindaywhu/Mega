@@ -17,9 +17,9 @@ def _name(value):
 
 
 def backbone_grid(spec, ahead=True):
-    """Expand v9 stage ownership. The external POD epoch protocol needs separate EP8 evidence."""
+    """Expand the fixed stage ownership. The external POD epoch protocol needs separate EP8 evidence."""
     expected = dict(
-        program="decode40_v9",
+        program="decode40_v10",
         c2=[2, 8, 14],
         c1=20,
         refresh=[24, 28, 32, 36],
@@ -130,7 +130,80 @@ def v9_scopes(stages, sync=3, ahead=True):
     return scopes
 
 
-def v9_visibility(stages, scopes, tile_n=64):
+# Grid, vector and cube refer to inserted rendezvous only. A scope at a
+# consumer can also hide FFTS, or a many-to-one publication in GM.
+V10_PROFILES = {
+    "v9": (0, 0, 0),
+    "q": (1, 0, 0),
+    "heads": (2, 0, 0),
+    "sf": (2, 64, 0),
+    "wv": (2, 32, 0),
+    "out": (2, 32, 1),
+    "full": (2, 32, 2),
+    "wide": (2, 64, 2),
+    "single": (1, 32, 2),
+    "lean": (1, 64, 1),
+}
+
+
+def v10_scopes(stages, profile):
+    q, w, hc = V10_PROFILES[profile]
+    scopes = v9_scopes(stages)
+    for name, scope in scopes.items():
+        op = name.split(".")[-1]
+        if q and op == "qkv" and scope == "grid":
+            scopes[name] = "heads"
+        elif q and op == "project":
+            scopes[name] = "vector"
+        elif w and op == "flash":
+            scopes[name] = "scales"
+        elif hc and op == "wo":
+            scopes[name] = "cols"
+        elif hc == 2 and op == "att_hc" and name != "L0.att_hc":
+            scopes[name] = "rows"
+    return scopes
+
+
+def v10_counts(scopes, profile):
+    from collections import Counter
+
+    q, w, _ = V10_PROFILES[profile]
+    counts = Counter(scopes.values())
+    outer = sum(counts[k] for k in ("grid", "cube", "vector"))
+    # Compare the same set of affected instructions. Multi-M Wv joins
+    # once after storing both M tiles. Single-M joins both K halves.
+    wave = q * counts["heads"]
+    layers = sum(name.endswith(".wo") for name in scopes)
+    transpose = 0 if w else layers
+    mid = layers if w == 32 else layers * 2
+    # Pinned B64 specializations, capture off. The two HC calls each have
+    # one chunk and two epilogue rendezvous. Gate fits in a single wave.
+    ops = Counter(name.split(".")[-1] for name in scopes)
+    common = dict(
+        qkv_internal=3 * ops["qkv"],
+        hc_epilogue=2 * (ops["att_hc"] + ops["expert_hc"]),
+        gate=ops["gate"],
+        payload_retirement=ops["ep8"],
+    )
+    affected = outer + wave + transpose + mid
+    return dict(
+        scopes=dict(counts),
+        cross_team=outer,
+        q_wave=wave,
+        flash_transpose=transpose,
+        wo_mid=mid,
+        affected_collectives=affected,
+        unchanged_collectives=common,
+        identified_collectives=affected + sum(common.values()),
+        # One more FP8 weight pass per layer for M32, excluding scales.
+        # Logical load volume, not measured HBM bytes.
+        extra_wo_weight_bytes=layers * (8 * 4096 * 1024 + 8192 * 5120) if w == 32 else 0,
+        # 28 active N64 tiles, five groups of four K256, eight row writers.
+        input_min_ticket_reads=counts["rows"] * ((1280 + 512) // 64) * (5120 // 1024) * (64 // 8),
+    )
+
+
+def v9_visibility(stages, scopes, tile_n=64, profile="v9"):
     """Causal reachability at stage boundaries, with explicit producer sets.
 
     A bit denotes completion on one physical core. Every core owns one
@@ -140,6 +213,9 @@ def v9_visibility(stages, scopes, tile_n=64):
     """
     if tile_n not in (64, 128):
         raise ValueError("unknown Gate specialization")
+    q, w, _ = V10_PROFILES[profile]
+    if profile != "v9" and scopes != v10_scopes(stages, profile):
+        raise ValueError("unexpected v10 edge or missing publication")
     vectors, cubes, cores = range(64), range(64, 96), range(96)
     seen = [0] * 96
     writers = {}
@@ -160,6 +236,47 @@ def v9_visibility(stages, scopes, tile_n=64):
             produced, base, sources = writers[slot]
             if produced != owner:
                 raise ValueError(f"{name}: stale {slot} from {owner}")
+            if op == "qkv" and slot == "x" and scopes[owner] == "rows":
+                # 28/32 AICs actually project 1792 columns. Each reads all
+                # M8 producers, but only the current K1024 slice at a time.
+                for k in range(5):
+                    deps = union(range(k, 40, 5))
+                    for c in range(64, 92):
+                        seen[c] |= deps
+                # Existing QKV down-projection FIX 0 + local ready. Every
+                # team's input handoff precedes that FFTS arrival.
+                done = union(cubes)
+                for u in cores:
+                    seen[u] |= done
+                continue
+            if op == "flash" and scopes[owner] == "heads":
+                if slot == "q":
+                    # Q is read only by Cube. The two job loads share the
+                    # first job's acquisition of all 32 head producers.
+                    done = union(cubes)
+                    for c in cubes:
+                        seen[c] |= done
+                elif slot.endswith(".swa"):
+                    for v in vectors:
+                        if not seen[v] & (1 << (base + (v | 1))):
+                            raise ValueError(f"{name}: unpublished local SWA")
+                else:
+                    raise ValueError(f"{name}: unexpected local read")
+                continue
+            if op == "wo" and scopes[owner] == "scales":
+                # Each transposer takes 16 independent AIV publications.
+                # All 32 AICs eventually read every row, in M-tile order.
+                for start in range(0, 64, w):
+                    for row in range(start, start + w, 16):
+                        group = union(range(row, row + 16))
+                        for c in cubes:
+                            seen[c] |= group
+                continue
+            if op == "expert_hc" and slot == "wo" and scopes[owner] == "cols":
+                for v in vectors:
+                    first = 64 + 4 * (v // 8)
+                    seen[v] |= union(range(first, first + 4))
+                continue
             if slot == "dual" and op == "gate":
                 # kPipeline=false, group M=4, one N wave, one K split.
                 # Each task consumes both 8-row halves of all five K chunks.
@@ -175,8 +292,8 @@ def v9_visibility(stages, scopes, tile_n=64):
             if slot == "selection" and op == "flash" and scopes[owner] == "team":
                 for dst in readers:
                     team = dst - 64 if dst >= 64 else dst // 2
-                    for row in (team, team + 32):
-                        src = 2 * (row % 32) + row // 32
+                    for row in (2 * team, 2 * team + 1) if q or w else (team, team + 32):
+                        src = row if q or w else 2 * (row % 32) + row // 32
                         if not seen[dst] & (1 << (base + src)):
                             raise ValueError(f"{name}: unpublished row {row}")
                 continue
@@ -202,7 +319,7 @@ def v9_visibility(stages, scopes, tile_n=64):
             done = union(sources)
             for u in cores:
                 seen[u] |= done
-        elif scope == "team":
+        elif scope in ("team", "heads", "rows", "scales", "cols"):
             for g in range(32):
                 local = (2 * g, 2 * g + 1, 64 + g)
                 done = union(local)
@@ -213,19 +330,17 @@ def v9_visibility(stages, scopes, tile_n=64):
     return tickets
 
 
-def verify_backbone(spec):
-    from collections import Counter
+def verify_backbone(spec, profile="full"):
 
     stages = backbone_grid(spec)
     # First check conservative storage generations and physical ownership.
     report = verify(expand_grid(stages))
     # Then independently require causal visibility with the actual scopes.
-    scopes = v9_scopes(stages)
-    counts = Counter(scopes.values())
+    scopes = v10_scopes(stages, profile)
     report.update(
-        scopes=dict(counts),
-        cross_team=sum(counts[k] for k in ("grid", "cube", "vector")),
-        gate_reads={n: v9_visibility(stages, scopes, n) for n in (64, 128)},
+        profile=profile,
+        **v10_counts(scopes, profile),
+        gate_reads={n: v9_visibility(stages, scopes, n, profile) for n in (64, 128)},
     )
     return report
 
@@ -357,4 +472,8 @@ def verify(jobs):
 if __name__ == "__main__":
     import sys
 
-    print(json.dumps(verify(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")))))
+    plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    report = verify(plan)
+    if len(sys.argv) > 2:
+        report["mega_backbone40"] = verify_backbone(plan["entries"]["mega_backbone40"], sys.argv[2])
+    print(json.dumps(report))

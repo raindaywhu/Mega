@@ -22,8 +22,30 @@ def validate(mode, records, binary):
         or any(type(v) is not int or v not in range(4 if k == "sync" else 2) for k, v in schedule.items())
     ):
         raise ValueError("invalid v9 schedule")
+    tiles = first.get("tiles")
+    if tiles is not None and (
+        not isinstance(tiles, dict)
+        or set(tiles) != {"q", "w", "hc"}
+        or any(
+            type(v) is not int or v not in ((0, 32, 64) if k == "w" else (0, 1, 2))
+            for k, v in tiles.items()
+        )
+    ):
+        raise ValueError("invalid v10 tiles")
+    samples = first.get("event_us", [])
+    if not isinstance(samples, list) or (samples and (not smoke or tiles is None or len(samples) > 99)):
+        raise ValueError("invalid timing evidence")
     routes_checked = cache_rows_checked = False
     for rank, r in enumerate(records):
+        if r.get("tiles") != tiles:
+            raise ValueError("mixed v10 tiles")
+        timings = r.get("event_us", [])
+        if (
+            not isinstance(timings, list)
+            or len(timings) != len(samples)
+            or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in timings)
+        ):
+            raise ValueError("missing or invalid rank timing")
         if r.get("schedule") != schedule:
             raise ValueError("mixed v9 schedule")
         if r["rank"] != rank or r["synthetic"] is not smoke or r["binary"] != binary:
@@ -84,6 +106,8 @@ def validate(mode, records, binary):
         roots=first["roots"],
         sparse_policy=first["sparse_policy"],
         schedule=schedule,
+        tiles=tiles,
+        slowest_step_us=[max(r["event_us"][i] for r in records) for i in range(len(samples))],
         provenance=first["provenance"],
         routes_checked=routes_checked,
         cache_rows_checked=cache_rows_checked,

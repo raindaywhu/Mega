@@ -294,6 +294,16 @@ def run(mode, folder):
         capture=data is not None,
         paired=policy == "paired",
     )
+    binary_tiles = model.lib.mega_v10_policy()
+    tiles = dict(q=binary_tiles // 1000, w=binary_tiles // 10 % 100, hc=binary_tiles % 10)
+    for k, v in tiles.items():
+        key = "MEGA_V10_" + k.upper()
+        if key in os.environ and os.environ[key] != str(v):
+            raise ValueError(f"{key} does not match compiled v10 policy")
+    samples = int(os.getenv("MEGA_V10_SAMPLES", "0"))
+    if not 0 <= samples <= 99 or (samples and data is not None):
+        raise ValueError("timing requires uncaptured synthetic EP8")
+    measured = []
     compiled = model.lib.mega_v9_policy()
     schedule = dict(
         sync=compiled // 100, peaks=compiled // 10 % 10, ahead=compiled % 10, window=int(window)
@@ -390,6 +400,31 @@ def run(mode, folder):
                     ).hexdigest(),
                 )
             )
+        # Identical synthetic step, fresh cache/history, no trace writes.
+        # Admission, tensor resets, host checks and rank barriers are untimed.
+        if samples:
+            start = torch.npu.Event(enable_timing=True)
+            stop = torch.npu.Event(enable_timing=True)
+            for i in range(samples + 2):
+                for bank_data in model.banks.values():
+                    for k in ("long", "index", "ring"):
+                        if k in bank_data:
+                            bank_data[k].zero_()
+                for swa in model.swa:
+                    swa.zero_()
+                model.prepare(**kw)
+                torch.npu.synchronize()
+                dist.barrier()
+                start.record()
+                output = model.launch()
+                stop.record()
+                stop.synchronize()
+                us = start.elapsed_time(stop) * 1000.0
+                model.finish()
+                if not torch.equal(output.cpu(), base) or not torch.equal(model.stats.cpu(), expected):
+                    raise AssertionError(f"timed synthetic replay drift at {i}")
+                if i >= 2:
+                    measured.append(us)
     dist.barrier()
     record = json.dumps(
         dict(
@@ -397,6 +432,8 @@ def run(mode, folder):
             synthetic=data is None,
             sparse_policy=policy,
             schedule=schedule,
+            tiles=tiles,
+            event_us=measured,
             engram_rows={str(k): dict(hits=w.hits, fetched=w.fetched) for k, w in model.windows.items()},
             roots=nroots,
             pages=model.pages,

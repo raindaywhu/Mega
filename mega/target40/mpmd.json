@@ -1,7 +1,7 @@
 {
   "format": "grid32-v1",
   "entries": {
-    "mega_backbone40": {"program":"decode40_v9","layers":40,"c2":[2,8,14],"c1":20,"refresh":[24,28,32,36],"engram":[1,14],"roots":2},
+    "mega_backbone40": {"program":"decode40_v10","layers":40,"c2":[2,8,14],"c1":20,"refresh":[24,28,32,36],"engram":[1,14],"roots":2},
     "mega_kv_pair": [
       {"id":"produce","unit":"AIV","after":[],"writes":["swa2","long","index"]},
       {"id":"score","unit":"mix","after":["produce"],"reads":{"index":"produce"},"writes":["logits"]},

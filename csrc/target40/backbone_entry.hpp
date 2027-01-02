@@ -1,6 +1,7 @@
 #pragma once
 #include "sparse_stage.hpp"
 #include "engram_mx.hpp"
+#include "target40/v10.hpp"
 
 namespace mega::v41::full {
 using namespace kv::backbone;
@@ -65,7 +66,13 @@ __aicore__ inline void pre_attention(const Record& rec,unsigned l,ResidualState 
         64,{0},{0},0,0,{5120,h.bf16},{5120,reinterpret_cast<uintptr_t>(q.x)},
         {80,reinterpret_cast<uintptr_t>(q.x_sf)},64};
     hc_b64<false>(shifted_args<HC>(h,src,x,n));
-    v9::edge<v9::Vector>();
+    if (MEGA_V10_HC>=2 && l>0) {
+        v10::publish_input(reinterpret_cast<v10::Slots>(t[kv::READ_IDS]),l+1);
+        v9::edge<v9::InputRows>();
+    } else {
+        // This first publication also orders the cross-launch flag reset.
+        v9::edge<v9::Vector>();
+    }
 }
 
 __aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial) {
@@ -80,7 +87,10 @@ __aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial
     if (l<20) c2_b64(a.c2);
     else if (l==20) project_b64<544,5120>(a.c2);
     else project_b64<32,5120>(a.c2);
-    v9::edge<v9::Grid>();
+    // Indexed Q and SWA were handed to both local AIVs by Team.
+    // The projected rows are stored by the mixed GEMM's AIV epilogue.
+    // The all-vector publication still gates the 8 indexed packs.
+    v9::edge<MEGA_V10_Q ? v9::Vector : v9::Grid>();
     auto scratch=reinterpret_cast<kv::Scratch>(1024);
     if ASC_IS_AIV {
         if (online) asc_vf_call<kv::online::clear>(dim3(256,1,1),partial,row_id());
@@ -121,18 +131,23 @@ __aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial
 
 __aicore__ inline void layer_attention(const AttentionPair& a,unsigned l,Partial partial) {
     const auto& z=a.layers[0];
+    auto* slots=reinterpret_cast<v10::Slots>(a.table[kv::READ_IDS]);
     if (l==2 || l==8 || l==14 || (l>=20 && !(l%4))) {
-        qkv_index_b64(z.qkv);
+        qkv_index_b64(z.qkv,slots,l+1);
         refresh(a,l,partial);
     } else {
-        qkv_b64(z.qkv);
-        v9::edge<v9::Grid>();
+        qkv_b64(z.qkv,slots,l+1);
+        // SWA for rows 2g and 2g+1 is private to team g. Q head waves
+        // are acquired inside the first Flash load, never by the gather.
+        v9::edge<MEGA_V10_Q ? v9::Heads : v9::Grid>();
     }
-    flash_stage_b64(a.p,a.aux);
-    // Includes the distributed scale transpose and the Flash credit drain.
-    v9::edge<v9::Grid>();
-    wo_stage_b64(a.p,z.wo);
-    v9::edge<v9::Cube>();
+    flash_stage_b64(a.p,a.aux,slots,l+1);
+    v9::edge<MEGA_V10_W ? v9::Scales : v9::Grid>();
+    wo_stage_b64(a.p,z.wo,slots,l+1);
+    if constexpr (MEGA_V10_HC) {
+        v10::publish_output(slots,l+1);
+        v9::edge<v9::OutputCols>();
+    } else v9::edge<v9::Cube>();
 }
 
 __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial partial) {
@@ -149,6 +164,7 @@ __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial par
         if (l==0) {
             state=rec.init; x=rec.zero;
             v9::publish(ready,0);
+            if constexpr (MEGA_V10_W || MEGA_V10_HC) v10::reset(ready);
         }
         pre_attention(rec,l,state,x);
         layer_attention(rec.attn,l,partial);
@@ -177,6 +193,9 @@ inline bool indexed(unsigned l) { return l==2 || l==8 || l==14 || (l>=20 && !(l%
 } // namespace mega::v41::full
 
 // Report the settings baked into this binary, independently of shell variables.
+extern "C" unsigned mega_v10_policy() {
+    return MEGA_V10_Q*1000+MEGA_V10_W*10+MEGA_V10_HC;
+}
 extern "C" unsigned mega_v9_policy() {
     return MEGA_V9_SYNC*100+MEGA_V9_PEAKS*10+MEGA_V9_AHEAD;
 }

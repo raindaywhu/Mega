@@ -7,9 +7,9 @@
 namespace mega::v41 {
 // B64/H5120. Norm/Quant (40 tasks) and Mix (8 tasks) fit on 64 AIVs.
 // Row-major SF for both formats. Keep projection HC on its column-SF specialization.
-__aicore__ inline void hc_expert_b64(const PodHC& args) {
+__aicore__ inline void hc_expert_b64(const PodHC& args,__gm__ uint32_t* slots=nullptr,unsigned epoch=0) {
     deep_gemm_pod::mega_mhc::mega_mhc_dual_stage<
-        4 * 5120, 1024, 1, true, true, true, true, true, 8, true, 16, true, true>(args);
+        4 * 5120, 1024, 1, true, true, true, true, true, 8, true, 16, true, true>(args,slots,epoch);
     retire_hc_b64();
 }
 

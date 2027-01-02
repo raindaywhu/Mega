@@ -37,6 +37,216 @@ def once(text, needle, replacement):
     return text.replace(needle, replacement)
 
 
+# Explicit optional operands preserve the standalone diagnostics in the same TU.
+# Only decode40 passes non-null storage. The preprocessor also removes the
+# branches from v9 controls and unrelated standalone entry points.
+TILE_ARGS = ", __gm__ uint32_t* mega_slots=nullptr, uint32_t mega_epoch=0"
+
+
+def qkv_tiles(src):
+    src = once(
+        src,
+        "uint32_t shape_m, uint32_t x_sf_stride\n) {",
+        "uint32_t shape_m, uint32_t x_sf_stride" + TILE_ARGS + "\n) {",
+    )
+    src = once(
+        src,
+        "float eps_hi, float eps_lo\n) {\n    static_assert(kSingleMBlock or BLOCK_M == 256);",
+        "float eps_hi, float eps_lo, bool mega_heads=false\n) {\n    static_assert(kSingleMBlock or BLOCK_M == 256);",
+    )
+    src = once(src, "const QKVLoRAArgs& layer_args)", "const QKVLoRAArgs& layer_args" + TILE_ARGS + ")")
+    src = once(
+        src,
+        "wa_sf, qkv, shape_m, x_sf_stride);",
+        "wa_sf, qkv, shape_m, x_sf_stride, mega_slots, mega_epoch);",
+    )
+    src = once(
+        src,
+        "cache_page_stride_bytes, eps_hi, eps_lo);",
+        "cache_page_stride_bytes, eps_hi, eps_lo, mega_slots && SHAPE_N==32768);",
+    )
+    marker = "                // Load data and 4-block scale chunks from GM to L1"
+    src = once(
+        src,
+        marker,
+        """#if MEGA_V10_HC >= 2
+                // X and its column SF are published together. Each scale load
+                // covers four K256 tiles across all eight M8 producers.
+                if (mega_slots && mega_epoch>1 && l1_stage_idx==0)
+                    ::mega::v41::v10::await(mega_slots,::mega::v41::v10::Input+k_idx/1024,8,5,mega_epoch);
+#endif
+"""
+        + marker,
+    )
+    marker = "                notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);\n            }\n        }\n        wait_intra_block(PIPE_MTE1, 0, kWeightDrainEvent);"
+    return once(
+        src,
+        marker,
+        """#if MEGA_V10_Q
+                // One head/core for each N wave. Publish FIX completion
+                // without waiting on the Q producer's critical path.
+                if (mega_heads) {
+                    static_assert(BLOCK_N==512 && kNumAICores==32);
+#if MEGA_V10_Q == 2
+                    if (n_base==0) asc_sync_inter_arrive(PIPE_FIX,8);
+#endif
+                    if (n_base==16384) asc_sync_inter_arrive(PIPE_FIX,9);
+                }
+#endif
+"""
+        + marker,
+    )
+
+
+def wo_tiles(src):
+    src = once(src, "const WvOProjArgs& layer_args)", "const WvOProjArgs& layer_args" + TILE_ARGS + ")")
+    # The pinned multi-M implementation already iterates and retires each
+    # epilogue tile. Select its AIC weight stream for two M32 tiles too.
+    src = once(
+        src,
+        "constexpr bool kAIVStreamsWv = BLOCK_M <= 128;",
+        "constexpr bool kAIVStreamsWv = kSingleMBlock && BLOCK_M <= 128;",
+    )
+    marker = "                copy_gm_to_l1(l1a_wv[l1_stage_idx], a_wv.index(0, k_idx), actual_m, BLOCK_K, kL2CtrlA);"
+    return once(
+        src,
+        marker,
+        """#if MEGA_V10_W
+                // AIV may already stage independent Wv weights. Block the
+                // first activation and SF read only on the current M tile.
+                if (mega_slots && k_block_idx==0) {
+                    static_assert(BLOCK_M==64 || (BLOCK_M==32 && !kSingleMBlock));
+                    ::mega::v41::v10::await(mega_slots,::mega::v41::v10::Scale+m_idx/16,BLOCK_M/16,1,mega_epoch);
+                }
+#endif
+"""
+        + marker,
+    )
+
+
+def hc_tiles(src):
+    src = once(
+        src,
+        "mega_mhc_dual_stage(const KernelArgs& layer_args)",
+        "mega_mhc_dual_stage(const KernelArgs& layer_args" + TILE_ARGS + ")",
+    )
+    marker = "            asc_lock(PIPE_MTE2, kUBXBufOffset + stage_idx);"
+    return once(
+        src,
+        marker,
+        """#if MEGA_V10_HC
+            // The first X prefetch in this split is h_begin_idx. Four
+            // adjacent N160 producers cover the full H640 interval.
+            static_assert(kHiddenPerSplit==640 && BLOCK_H==128);
+            if (mega_slots && h_idx==h_begin_idx)
+                ::mega::v41::v10::await(mega_slots,::mega::v41::v10::Output+h_begin_idx/160,4,1,mega_epoch);
+#endif
+"""
+        + marker,
+    )
+
+
+def flash_config(src):
+    marker = "sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params"
+    return once(src, marker + ");", marker + TILE_ARGS + ");")
+
+
+def flash_tiles(src):
+    src = once(
+        src,
+        '#include "config.h"',
+        """#include "config.h"
+#ifdef MEGA_BACKBONE
+#include <utils/debug/asc_assert.h>
+#include "target40/v10.hpp"
+#endif""",
+    )
+    marker = "sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params"
+    src = once(src, marker + ") {", marker + TILE_ARGS.replace("=nullptr", "").replace("=0", "") + ") {")
+    marker = "        return _get_outer_loop_args(0u, (uint32_t)get_block_idx() / NUM_HEAD_SPLITS);"
+    src = once(
+        src,
+        marker,
+        """#if MEGA_V10_Q || MEGA_V10_W
+        if (mega_slots) return _get_outer_loop_args(0u,2u*(uint32_t)get_block_idx());
+#endif
+"""
+        + marker,
+    )
+    marker = "        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP;"
+    if src.count(marker) != 2:
+        raise ValueError("unexpected Flash decode iterator")
+    src = src.replace(
+        marker,
+        marker
+        + """
+#if MEGA_V10_Q || MEGA_V10_W
+        if (mega_slots) nxt_s_q_idx=cur_job.job_idx==0 ? cur_job.batch_or_s_q_idx+1 : total_q;
+#endif""",
+    )
+    for half, buf in enumerate(("lo", "hi")):
+        marker = f"            asc_copy_gm2l1_nd2nz(\n                l1_q_buf_{buf} +"
+        wait = (
+            "#if MEGA_V10_Q == 2\n                asc_sync_inter_wait(PIPE_MTE2,8);\n#else\n                asc_sync_inter_wait(PIPE_MTE2,9);\n#endif"
+            if not half
+            else "                asc_sync_inter_wait(PIPE_MTE2,9);"
+        )
+        src = once(
+            src,
+            marker,
+            ("#if MEGA_V10_Q" if not half else "#if MEGA_V10_Q == 2")
+            + """
+            if (mega_slots && args.job_idx==0 && params.stride_q_b==32768) {
+"""
+            + wait
+            + """
+            }
+#endif
+"""
+            + marker,
+        )
+    marker = "                            asc_sync_inter_arrive(PIPE_MTE3, InterCoreFlags::SYNC_BEFORE_SF_TRANSPOSE);"
+    if src.count(marker) != 2:
+        raise ValueError("unexpected Flash transpose producers")
+    src = src.replace(
+        marker,
+        """#if MEGA_V10_W
+                            if (!mega_slots)
+#endif
+"""
+        + marker,
+    )
+    marker = "            asc_sync_inter_wait(PIPE_MTE2, InterCoreFlags::SYNC_BEFORE_SF_TRANSPOSE);"
+    src = once(
+        src,
+        marker,
+        """            uint32_t mega_row=(get_block_idx()*2 + get_subblockid()) * NUM_Q_TOKENS_PER_SF_TRANSPOSE;
+#if MEGA_V10_W
+            static_assert(NUM_Q_TOKENS_PER_SF_TRANSPOSE==16 && H_Q==64 && MMA_M_PER_V==32);
+            if (mega_slots)
+                mega_row=::mega::v41::v10::transpose_start(mega_slots,mega_epoch);
+            else
+#endif
+"""
+        + marker,
+    )
+    src = once(
+        src,
+        "for (uint32_t s_q_idx = (get_block_idx()*2 + get_subblockid()) * NUM_Q_TOKENS_PER_SF_TRANSPOSE;",
+        "for (uint32_t s_q_idx = mega_row;",
+    )
+    marker = "                rls_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);"
+    return once(
+        src,
+        marker,
+        marker
+        + """
+#if MEGA_V10_W
+                if (mega_slots) ::mega::v41::v10::transpose_done(mega_slots,mega_epoch,s_q_idx);
+#endif""",
+    )
+
+
 def dg_stage(src, name, arg, repo="deepgemm"):
     # Keep upstream internal returns inside the new device function. Never
     # substitute these statements directly into the layer loop.
@@ -89,7 +299,10 @@ def dg_stage(src, name, arg, repo="deepgemm"):
             + """
                     }""",
         )
+    if name == "v41f_qkv_lora_kernel":
+        src = qkv_tiles(src)
     if name == "v41f_wv_o_proj_kernel":
+        src = wo_tiles(src)
         # Separate both the host argument type and device constants/helpers.
         src = src.replace("deep_gemm::experimental", "deep_gemm::mega_wo")
     if any(key in src for key in ("__global__", "get_replicated_args<", "asc_init();", "<<<")):
@@ -109,6 +322,8 @@ def pod_header(src, name):
         src = once(src, entry + "_stage(", POD_STAGES[name] + "(")
     src = re.sub(r"\bdeep_gemm\b", "deep_gemm_pod", src)
     src = re.sub(r"\bDEEP_GEMM_(NATIVE_A4|COMBINE_URMA|PACKED_COMBINE)\b", r"MEGA_POD_\1", src)
+    if name == "mega_mhc.hpp":
+        src = hc_tiles(src)
     if name == "mega_moe.hpp":
         # Reuse the existing AIC join after both readers have retired.
         # Publish output stores too, before either AIV releases cleanup.
@@ -250,7 +465,7 @@ def flash_stage(src):
     marker = "template<typename Kernel>\n__global__ __mix__(1, 2) void sparse_attn_fwd_kernel("
     if src.count(marker) != 1 or "void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(" not in src:
         raise ValueError("unrecognized FlashMLA implementation")
-    body = src.split(marker)[0]
+    body = flash_tiles(src.split(marker)[0])
     body = once(
         body, "    AscendC::InitSocState();", "    // Caller must cover InitSocState at outer entry."
     )
@@ -329,7 +544,15 @@ def generate(bank):
         for k in ("kerutils_for_ascend_npu.h", "common/common.h", "device/ascend/common.h")
     ]
     for path in flash:
-        add("flash/" + path, "flashmla/" + path, flash_stage if path.endswith("/kernel_body.h") else None)
+        add(
+            "flash/" + path,
+            "flashmla/" + path,
+            flash_stage
+            if path.endswith("/kernel_body.h")
+            else flash_config
+            if path == FLASH_ROOT + "config.h"
+            else None,
+        )
 
     def select_stage(text):
         # Keep the upstream device body, drop both dispatch layers.
@@ -676,6 +899,16 @@ def main():
                 source = f"build/reuse/{name}.asc" if name == "select_probe" else f"csrc/{name}.asc"
                 command = remote.build_args(Path(root), source, tmp, reuse=True)
                 if name == "backbone40":
+                    for var, default, values in (
+                        ("MEGA_V10_Q", "2", ("0", "1", "2")),
+                        ("MEGA_V10_W", "32", ("0", "32", "64")),
+                        ("MEGA_V10_HC", "2", ("0", "1", "2")),
+                    ):
+                        option = os.getenv(var, default)
+                        if option not in values:
+                            parser.error(f"invalid {var}={option}")
+                        command.insert(1, f"-D{var}={option}")
+                        print(var, option, flush=True)
                     for var, default in (
                         ("MEGA_V9_SYNC", "3"),
                         ("MEGA_V9_PEAKS", "1"),

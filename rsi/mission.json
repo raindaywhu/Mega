@@ -1,28 +1,28 @@
 {
   "base": "HEAD",
   "device_reuse": true,
-  "north_star": "v9 第一优先级是 csrc/backbone40.asc / mega_backbone40 整体编译与预约 EP8 真实前向。静态账本从 319 改为 80 次混合集合、100 次 AIV 集合、40 次 AIC 集合。内部同步另计。用 docs/V9.md 的七档消融定位首错和最慢 rank，只有实测合格后才推广。L2→L3 等检查仅用于定位并防止回退。DeepSeek V4.1-Flash / 950DT 高吞吐 Decode。直接调用已锁定的上游设备函数，先诊断合编和重入。先读 docs/V9.md 和 docs/V8_REVIEW.md，验证 4 个独立 KV 源、HC/Gate/POD 事件回收和五步合成回归。真实权重逐 token 核对路由，配对比较 Gate N64/128、C1 4/1 组和 Sparse paired/serial。交付每 rank 一次 launch 执行 L0–39 全部 Attention、MoE 和通信。离线静态 MPMD，同一物理 AIC/AIV 计算分时独占。采用 POD 原生路由 W4A4、共享 FP8、Gate BF16，逐算子核对部署版本。首选每卡 B64、DP8/TP1/EP8。Attention 分波、目的端整批按专家聚合。对齐模型质量、TTFT/TPOT P95 并持续提高有效提交输出 token/s/卡。禁止以代理、单算子或单次图回放结题。",
+  "north_star": "v10 优先合编 csrc/backbone40.asc 和预约 EP8 整体前向。按 docs/V10.md 核验外层混合、AIV、AIC 从 80/100/40 到 full 的 0/69/0。计入 Q 两波和 Wo 内部汇合，可比子集 340→173，另测内部等待。不能据此推断性能。L2→L3 等检查仅用于定位并防止回退。DeepSeek V4.1-Flash / 950DT 高吞吐 Decode。直接调用已锁定的上游设备函数，先诊断合编和重入。先读 docs/V10.md、docs/V9.md 和 docs/V8_REVIEW.md，验证 4 个独立 KV 源、HC/Gate/POD 事件回收和五步合成回归。真实权重逐 token 核对路由，配对比较 Gate N64/128、C1 4/1 组和 Sparse paired/serial。交付每 rank 一次 launch 执行 L0–39 全部 Attention、MoE 和通信。离线静态 MPMD，同一物理 AIC/AIV 计算分时独占。采用 POD 原生路由 W4A4、共享 FP8、Gate BF16，逐算子核对部署版本。首选每卡 B64、DP8/TP1/EP8。Attention 分波、目的端整批按专家聚合。对齐模型质量、TTFT/TPOT P95 并持续提高有效提交输出 token/s/卡。禁止以代理、单算子或单次图回放结题。",
   "gates": [
     {
       "name": "l2_l3_kv", "kind": "develop", "layers": [2,3],
       "focus": ["kv", "index"],
       "upstream": ["plan", "kv", "index"],
       "reuse": ["kv", "score"],
-      "goal": "对照 96 核同步事件和 rsi/mpmd.py 的可见性检查，破坏单个依赖应能被拦截。先看 preflight 中 csrc/backbone40.asc 并修复全量单元，之后所有修复必须在同一单元保留 40 层循环。不得移除 MEGA_BACKBONE 或降级只编 v7。检查 v7 的三段 score tile 交替、切分行及换批清理。精确比较 logical ID、mapped、used、BF16 同分、正负零、长度 0/511/512/513/65537，以及一行跨多个团队。保留 v6 对照。先检查 preflight.cross_layer 和 mega_kv_pair 的真实结果，复用现有实现并修复首个失败点。先读设备预检及 score_probe，按索引精度直接接 index_score，CANN 路径复用匹配的 KV VF，FlashMLA 另做 528/288 的打包。L2→L3 第一个真实依赖。在 csrc/target40.asc 由一个设备入口处理 L2 的 C2 压缩、索引、TopK、写窗以及 L3 的真实读取和独立写窗。可从参考投影输入切入。覆盖正常、扰动、恢复和无压缩行。不在此关实现整套 MoE。分别验证 C2 页长 64、SWA 页长 128、真实 page pitch、CANN 544/320 与 FlashMLA 528/288 两套输入。复用 pre-RoPE latent 做索引，校验有效压缩长度、环形窗、无效槽位和换代。测一次映射后 L3 复用，禁止复用 SWA。"
+      "goal": "先检查 v10 双向事件和 GM 票据跨步重置，重复启动并延迟最后的生产者。对照 96 核同步事件和 rsi/mpmd.py 的可见性检查，破坏单个依赖应能被拦截。先看 preflight 中 csrc/backbone40.asc 并修复全量单元，之后所有修复必须在同一单元保留 40 层循环。不得移除 MEGA_BACKBONE 或降级只编 v7。检查 v7 的三段 score tile 交替、切分行及换批清理。精确比较 logical ID、mapped、used、BF16 同分、正负零、长度 0/511/512/513/65537，以及一行跨多个团队。保留 v6 对照。先检查 preflight.cross_layer 和 mega_kv_pair 的真实结果，复用现有实现并修复首个失败点。先读设备预检及 score_probe，按索引精度直接接 index_score，CANN 路径复用匹配的 KV VF，FlashMLA 另做 528/288 的打包。L2→L3 第一个真实依赖。在 csrc/target40.asc 由一个设备入口处理 L2 的 C2 压缩、索引、TopK、写窗以及 L3 的真实读取和独立写窗。可从参考投影输入切入。覆盖正常、扰动、恢复和无压缩行。不在此关实现整套 MoE。分别验证 C2 页长 64、SWA 页长 128、真实 page pitch、CANN 544/320 与 FlashMLA 528/288 两套输入。复用 pre-RoPE latent 做索引，校验有效压缩长度、环形窗、无效槽位和换代。测一次映射后 L3 复用，禁止复用 SWA。"
     },
     {
       "name": "l2_l3_attn", "kind": "develop", "layers": [2,3],
       "focus": ["attention"],
       "upstream": ["plan", "attention", "kv", "index"],
       "reuse": ["kv", "score", "c2", "qkv", "flash", "wo"],
-      "goal": "对照诊断 attention_v7_layer 和 v9 refresh，核对索引激活维度、Flash 每组行 g 与 g+32 以及组内双向通知。验证 L2、8、14 三次重入及普通层 Q 行距。v7 强制回归 mega_attention_v7 两种模式。先核对 preflight.cross_layer.v7 的八例，按 docs/V7.md 用固定种子跑 v6、lean、online 和独立 DeepSelect。全量分数毒化不能被写，逐项检查 L2 扰动是否到达 L3。保留 Flash→Wo 与量化 scale 发布边，32 组角色独占。每次仅改一个等待，保存 trace 与反例。先检查 mega_attention_pair，保留 mega_kv_pair 回归。核验 36864→32768 行距、C2 输出、索引 Q 和 weights_proj，禁止注入 L2 中间投影及选中结果。沿用 flash_wo_b64 的直接布局交接和诊断 ABI。必须接 qkv_b64 并核实 Q-A ×2、scale 和 BF16 索引分支。诊断的预选输入不得替代本关真实索引。在上一关基础上完成两层投影、RoPE、真实稀疏 Attention 和输出投影。首选已接入的 FlashMLA 设备调用和 DeepGEMM Wo。paged_team_body 留作独立对照。可用参考提供进入 L3 的 HC，压缩 KV 和索引必须由本次 L2 生产。验证仅滑窗、尾块、页表换代。先保留正确性路径，再对照 Q-A 1280 与 KV 512 合并投影、Q 旋转量化、Attention 输出共轭旋转直连 WoA/WoB。检查是否真的省掉中间写回。对照实际 CANN 或 FlashMLA 的顺序与缩放。"
+      "goal": "对照 v9 的 g 与 g+32 和 v10 的 2g、2g+1。核对 Q 两半头组 FIX 发布与 MTE2 首次读、SWA 同组归属、索引八层的投影发布。检查 Flash 两个 AIV 的 FP8 和 SF，最后写入后 16 行转置再交接 Wv M32。对照 M64 读取、GM 轮询和权重重读。验证 L2、8、14 三次重入及普通层 Q 行距。v7 强制回归 mega_attention_v7 两种模式。先核对 preflight.cross_layer.v7 的八例，按 docs/V7.md 用固定种子跑 v6、lean、online 和独立 DeepSelect。全量分数毒化不能被写，逐项检查 L2 扰动是否到达 L3。保留 Flash→Wo 与量化 scale 发布边，32 组角色独占。每次仅改一个等待，保存 trace 与反例。先检查 mega_attention_pair，保留 mega_kv_pair 回归。核验 36864→32768 行距、C2 输出、索引 Q 和 weights_proj，禁止注入 L2 中间投影及选中结果。沿用 flash_wo_b64 的直接布局交接和诊断 ABI。必须接 qkv_b64 并核实 Q-A ×2、scale 和 BF16 索引分支。诊断的预选输入不得替代本关真实索引。在上一关基础上完成两层投影、RoPE、真实稀疏 Attention 和输出投影。首选已接入的 FlashMLA 设备调用和 DeepGEMM Wo。paged_team_body 留作独立对照。可用参考提供进入 L3 的 HC，压缩 KV 和索引必须由本次 L2 生产。验证仅滑窗、尾块、页表换代。先保留正确性路径，再对照 Q-A 1280 与 KV 512 合并投影、Q 旋转量化、Attention 输出共轭旋转直连 WoA/WoB。检查是否真的省掉中间写回。对照实际 CANN 或 FlashMLA 的顺序与缩放。"
     },
     {
       "name": "l2_l3", "kind": "develop", "layers": [2,3],
       "focus": ["hc", "expert"],
       "upstream": ["plan", "hc", "expert", "attention"],
       "reuse": ["kv", "score", "qkv", "flash", "wo", "hc", "hc_a4", "gate"],
-      "goal": "核对 40 个 8×1024 分片、N64/128 的 24/12 个消费者、最后一次读和跨步重置，采集首个卡住的 epoch 与槽位。保留 Gate 波末和 POD 全部参与者。有 EP8 授权的总控先跑 scripts/v9.sh ep8 grid 和 full 两档，失败才分别运行双层和独立 POD 缩小范围。单卡回归独立保留。以 csrc/target40/chain_entry.hpp 和 mega/check_chain.py 为起点。先修 chain_ep8.so 的合编。核查两次专家调用的独立对称根、L2 投影列 scale 到 L3 QKV、L3 独立 SWA。EP8 只能在预约八卡组执行 scripts/v7.sh ep8。单卡走独立专家回归并标注未验证 EP，禁止启动集合通信或伪造验收。投影用 hc_b64，专家接 bind_pod_b64、hc_expert_b64 和 gate_b64。对照 POD 双量化原测，校验 BF16、FP8、FP4 与独立行 scale，检查低高半字节、错用共享 scale 和旧 +6 补偿反例。闭合 L2 Full → L3 Reuse。禁止再注入 L3 输入。两层都包含真实 HC、归一化、路由、共享及选中路由专家 GEMM 与残差。一个混合入口，L3 实际消费 L2 最终状态、选中压缩 KV 和索引。保持先前接口的回归。以 MegaMHC 和 MegaGate 用例验证 shifted pre、post、residual、Sinkhorn、RMS。QKV 用列布局 scale，路由用行布局，保留 BF16 gate。独立检查共享与路由专家的逐算子精度，禁止统一套用 FP4。"
+      "goal": "验证 Wo→HC 分割 640 列只等 4 个 N160 输出，L1 起 HC→QKV 每 K1024 只等 8 个生产者，检查尾部与毒化。核对 40 个 8×1024 分片、N64/128 的 24/12 个消费者、最后一次读和跨步重置，采集首个卡住的 epoch 与槽位。保留 Gate 波末和 POD 全部参与者。有 EP8 授权的总控先跑 scripts/v9.sh ep8 grid 和 full 两档，失败才分别运行双层和独立 POD 缩小范围。单卡回归独立保留。以 csrc/target40/chain_entry.hpp 和 mega/check_chain.py 为起点。先修 chain_ep8.so 的合编。核查两次专家调用的独立对称根、L2 投影列 scale 到 L3 QKV、L3 独立 SWA。EP8 只能在预约八卡组执行 scripts/v7.sh ep8。单卡走独立专家回归并标注未验证 EP，禁止启动集合通信或伪造验收。投影用 hc_b64，专家接 bind_pod_b64、hc_expert_b64 和 gate_b64。对照 POD 双量化原测，校验 BF16、FP8、FP4 与独立行 scale，检查低高半字节、错用共享 scale 和旧 +6 补偿反例。闭合 L2 Full → L3 Reuse。禁止再注入 L3 输入。两层都包含真实 HC、归一化、路由、共享及选中路由专家 GEMM 与残差。一个混合入口，L3 实际消费 L2 最终状态、选中压缩 KV 和索引。保持先前接口的回归。以 MegaMHC 和 MegaGate 用例验证 shifted pre、post、residual、Sinkhorn、RMS。QKV 用列布局 scale，路由用行布局，保留 BF16 gate。独立检查共享与路由专家的逐算子精度，禁止统一套用 FP4。"
     },
     {
       "name": "l0_l3", "kind": "develop", "layers": [0,1,2,3],
@@ -57,14 +57,14 @@
       "focus": ["expert"],
       "upstream": ["plan", "hc", "expert"],
       "reuse": ["kv", "score", "qkv", "flash", "wo", "hc", "hc_a4", "gate", "sparse_score", "ep"],
-      "goal": "单独对比 gate 和 pod，核对双 AIV 输出写完再发 cleanup、AIC 全部退休、下一层消费顺序与跨步状态。禁止通过删除跨 rank 完成协议绕过超时。总控须先执行 scripts/v9.sh ep8 grid 和 full 两档，核对 8 份回执和逐层计数。独占设备才运行，按容量加做 MEGA_ROOTS=40 对照并用 trace 核实双根协议。禁止单卡模拟晋级为真实 EP8。需要定位时在预约 EP8 执行 v7 双层复核，收齐八个 rank 的 raw log、二进制和单发射 trace。检查 epoch、回收、尾波与热专家。复用根前证明对端已释放，不可将局部 join 当跨卡信号。先整段保留 EP8 32 组角色和回收协议。ep8_w4a8 只作控制组。直接接 ep8_w4a4 与 POD 的原生 A4 设备函数，先验证 B64 全网格 MTE。用 docs/POD_A4W4.md 中的独立诊断对比同版上游，确认分配根、版本、权重 NZ、+6 反例。禁止混用不同版地址或将独立调用算进融合。把前面各切片接进真正的设备内 EP dispatch、共享和路由专家、combine。Attention 可分波，在目的端整批聚合专家。实现可实跑的多卡入口、代次和窗口回压。覆盖零工作 rank、迟到、偏斜和重复回包。单卡回放只记开发覆盖。用 tools/mega_route_replay.py 对比每波重读、整批合并与末波前满块比例，优先验证早发与合并，禁止将估计值当作 HBM 实测。核对 MegaGate 输出到 MegaMoE 对称缓冲、实际 MMA、scale、dispatch、combine 和共享专家。统计最慢 rank 的满块、残块、重读、等待，比较早发整批与逐波执行。"
+      "goal": "单独对比 gate 和 pod，核对双 AIV 输出写完再发 cleanup、AIC 全部退休、下一层消费顺序与跨步状态。禁止通过删除跨 rank 完成协议绕过超时。总控在与控制器错开的独占时段执行 bash scripts/v10.sh ep8 matrix，核对 8 份回执和逐层计数。独占设备才运行，按容量加做 MEGA_ROOTS=40 对照并用 trace 核实双根协议。禁止单卡模拟晋级为真实 EP8。需要定位时在预约 EP8 执行 v7 双层复核，收齐八个 rank 的 raw log、二进制和单发射 trace。检查 epoch、回收、尾波与热专家。复用根前证明对端已释放，不可将局部 join 当跨卡信号。先整段保留 EP8 32 组角色和回收协议。ep8_w4a8 只作控制组。直接接 ep8_w4a4 与 POD 的原生 A4 设备函数，先验证 B64 全网格 MTE。用 docs/POD_A4W4.md 中的独立诊断对比同版上游，确认分配根、版本、权重 NZ、+6 反例。禁止混用不同版地址或将独立调用算进融合。把前面各切片接进真正的设备内 EP dispatch、共享和路由专家、combine。Attention 可分波，在目的端整批聚合专家。实现可实跑的多卡入口、代次和窗口回压。覆盖零工作 rank、迟到、偏斜和重复回包。单卡回放只记开发覆盖。用 tools/mega_route_replay.py 对比每波重读、整批合并与末波前满块比例，优先验证早发与合并，禁止将估计值当作 HBM 实测。核对 MegaGate 输出到 MegaMoE 对称缓冲、实际 MMA、scale、dispatch、combine 和共享专家。统计最慢 rank 的满块、残块、重读、等待，比较早发整批与逐波执行。"
     },
     {
       "name": "backbone40", "kind": "develop", "layers": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39],
       "focus": ["hc", "expert", "attention", "index", "kv"],
       "upstream": ["plan", "kv", "index", "attention", "hc", "expert", "engram"],
       "reuse": ["kv", "score", "qkv", "flash", "wo", "hc", "hc_a4", "gate", "sparse_score", "ep"],
-      "goal": "按 grid、directed、gate、pod、peaks、ahead、full 顺序逐档收集 8 份一致配置和首个数值差异。关闭 capture 单独量性能。用 v9 的 mega_backbone40 和生产权重替换合成输入。执行 scripts/v9.sh golden matrix，逐 rank 拿到 40 层 Wo、FFN 输出、HC 和终态，同时独立校验每次选中与实际启动数。回执不足不晋级。保持 v8 运行时层表循环。不能为每层保留独立 POD 根，验证双缓冲与回收代际。从设备层表传参，公共实现不按 40 层复制，审计 EMPTY 信用、缓冲回收和指令缓存。补齐所有未覆盖层和重选分支，使用层表与公共设备函数串起 L0–39。每 rank 一个常驻混合入口，包含全部真实计算、跨核与跨卡依赖。连续多步核对 HC、KV、TopK、专家分配和最终输出。提供逐 rank profiler 采集与解析。逻辑回放不得标为多卡验收。层表分别记录 KV、选择和候选来源。复用设备函数体，按代次管理工作区、事件、对称缓冲。采集代码体积与取指停顿。"
+      "goal": "按 v9、q、heads、sf、wv、out、full、wide、single、lean 顺序逐档收集 8 份一致配置和首个数值差异。关闭 capture 单独量性能。用 v10 的 mega_backbone40 和生产权重替换合成输入。执行 bash scripts/v10.sh golden matrix，逐 rank 拿到 40 层 Wo、FFN 输出、HC 和终态，同时独立校验每次选中与实际启动数。回执不足不晋级。保持 v8 运行时层表循环。不能为每层保留独立 POD 根，验证双缓冲与回收代际。从设备层表传参，公共实现不按 40 层复制，审计 EMPTY 信用、缓冲回收和指令缓存。补齐所有未覆盖层和重选分支，使用层表与公共设备函数串起 L0–39。每 rank 一个常驻混合入口，包含全部真实计算、跨核与跨卡依赖。连续多步核对 HC、KV、TopK、专家分配和最终输出。提供逐 rank profiler 采集与解析。逻辑回放不得标为多卡验收。层表分别记录 KV、选择和候选来源。复用设备函数体，按代次管理工作区、事件、对称缓冲。采集代码体积与取指停顿。"
     },
     {
       "name": "generation", "kind": "develop",
@@ -88,7 +88,7 @@
       "focus": ["expert", "attention", "index", "kv", "hc"],
       "upstream": ["plan", "attention", "kv", "index", "hc", "expert", "gen"],
       "reuse": ["kv", "score", "qkv", "flash", "wo", "hc", "hc_a4", "gate", "sparse_score", "ep"],
-      "goal": "优先用最慢 rank 的整步实测判断 99 处跨组汇合消除能否抵消局部握手、轮询与额外排序。每轮同输入 ABBA，报告分位和每步有效提交数，回退劣化项。优先比较 v9 各档、同实现逐层发射和最快合格原生链路，测出 C1 全量打分、候选排序、缓存准入、每次网格汇合、EP 尾部和指令缓存的占比。一次只改一项。先归因 v6→lean→online 和双层链，再做 40 层整机 ABBA。分开报告 selector-only，禁止加到主干或替代原生基线。若长序列候选回退，先检查 AIV scan、UB 溢出、Cube 反压及等待尾部，允许按实测长度桶选择精确分支。先以保守全网格为对照，计时 SF 转置尾部、GM 布局交接、精确 TopK 归并、EP8 等待。以每卡 B64 的 DP8/TP1/EP8 为主验收点。用同卡同栈原生 vLLM-Ascend 标定首个合格版本。后续先挑战当前最佳候选，胜出后再复测原生。只在显著领先原生时标记 verified_service。基于最慢 rank 对比按专家聚合、通信与计算流水、权重预取、同步、布局及指令缓存。每次重过跨层数值与质量、TTFT/TPOT P95、真实多卡和逐 rank 单 launch 检查。未给绝对目标就持续搜索到预算结束。固定基线、精度指纹、部署栈和流量。按热区一次证伪一个假设，优先槽位复用、直接布局交接、专家聚合及尾波。"
+      "goal": "总控先在独占时段用 bash scripts/v10.sh abba full、wide、single 和 lean 分开对比 v9，收齐同输入八卡合成事件与正确性，查 Q 双波成本、M32 权重重读和 lean 的单波 M64 取舍、SF 与 HC 轮询、最慢 rank 和尾部，再用真实服务独立复核。每轮同输入 ABBA，报告分位和每步有效提交数，回退劣化项。优先比较 v10 各档、同实现逐层发射和最快合格原生链路，测出 C1 全量打分、候选排序、缓存准入、每次网格汇合、EP 尾部和指令缓存的占比。一次只改一项。先归因 v6→lean→online 和双层链，再做 40 层整机 ABBA。分开报告 selector-only，禁止加到主干或替代原生基线。若长序列候选回退，先检查 AIV scan、UB 溢出、Cube 反压及等待尾部，允许按实测长度桶选择精确分支。先以保守全网格为对照，计时 SF 转置尾部、GM 布局交接、精确 TopK 归并、EP8 等待。以每卡 B64 的 DP8/TP1/EP8 为主验收点。用同卡同栈原生 vLLM-Ascend 标定首个合格版本。后续先挑战当前最佳候选，胜出后再复测原生。只在显著领先原生时标记 verified_service。基于最慢 rank 对比按专家聚合、通信与计算流水、权重预取、同步、布局及指令缓存。每次重过跨层数值与质量、TTFT/TPOT P95、真实多卡和逐 rank 单 launch 检查。未给绝对目标就持续搜索到预算结束。固定基线、精度指纹、部署栈和流量。按热区一次证伪一个假设，优先槽位复用、直接布局交接、专家聚合及尾波。"
     }
   ]
 }

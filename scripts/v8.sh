@@ -20,20 +20,30 @@ if [[ $mode != build ]]; then
 fi
 # Direct v8 invocation retains the all-grid control.
 label=v8
-if [[ -z ${MEGA_V9_PROFILE:-} ]]; then
+if [[ -n ${MEGA_V10_PROFILE:-} ]]; then
+    [[ $MEGA_V10_PROFILE =~ ^(v9|q|heads|sf|wv|out|full|wide|single|lean)$ ]] || exit 2
+    label=v10-$MEGA_V10_PROFILE
+elif [[ -z ${MEGA_V9_PROFILE:-} ]]; then
     export MEGA_V9_SYNC=0 MEGA_V9_PEAKS=0 MEGA_V9_AHEAD=0 MEGA_V9_WINDOW=0
 else
     [[ $MEGA_V9_PROFILE =~ ^(grid|directed|gate|pod|peaks|ahead|full)$ ]] || exit 2
     label=v9-$MEGA_V9_PROFILE
 fi
+if [[ -z ${MEGA_V10_PROFILE:-} ]]; then
+    export MEGA_V10_Q=0 MEGA_V10_W=0 MEGA_V10_HC=0 MEGA_V10_SAMPLES=0
+fi
 log=$(mktemp -d "results/$label-$mode-XXXXXXXX")
 echo "Output $log"
 exec > >(tee "$log/output.log") 2>&1
 echo "$label sync=$MEGA_V9_SYNC peaks=$MEGA_V9_PEAKS ahead=$MEGA_V9_AHEAD window=$MEGA_V9_WINDOW"
-git rev-parse HEAD
+git rev-parse HEAD | tee "$log/commit"
 git status --short
 python3 rsi/upstream.py audit
-python3 rsi/mpmd.py mega/target40/mpmd.json
+if [[ -n ${MEGA_V10_PROFILE:-} ]]; then
+    python3 rsi/mpmd.py mega/target40/mpmd.json "$MEGA_V10_PROFILE"
+else
+    python3 rsi/mpmd.py mega/target40/mpmd.json > /dev/null
+fi
 python3 rsi/device.py --build-backbone --build-pod
 sha256sum build/backbone40.so build/pod_ep8.so
 if [[ $mode != build ]]; then
@@ -41,4 +51,7 @@ if [[ $mode != build ]]; then
     timeout --kill-after=30s 1800s torchrun --standalone --nnodes=1 --nproc-per-node=8 \
         -m mega.check_backbone "$mode" "$log"
     python3 -m rsi.backbone_receipt "$mode" "$log"
+    if [[ -n ${MEGA_V10_ABBA:-} && $MEGA_V10_SAMPLES != 0 ]]; then
+        printf '%s\n' "$log" >>"$MEGA_V10_ABBA/runs"
+    fi
 fi

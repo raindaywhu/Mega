@@ -137,9 +137,26 @@ def test_locked_extraction_and_layout(package, tmp_path):
     device.stage(package, out, False)
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["pins"] == upstream.PINS
-    assert (
-        sum(i["adapted"] for i in manifest["entries"].values() if not i["source"].startswith("pod/")) == 11
-    )
+    # Both Flash declaration and definition carry the optional v10 operands.
+    # Check the precise non-POD surface, not just the number of rewrites.
+    assert {
+        path
+        for path, item in manifest["entries"].items()
+        if item["adapted"] and not item["source"].startswith("pod/")
+    } == {
+        "flash/csrc/ascend_kernels/prefill/sparse/config.h",
+        "flash/csrc/ascend_kernels/prefill/sparse/kernel_body.h",
+        "include/deep_gemm/bf16_gemm.hpp",
+        "include/deep_gemm/experimental/v41f_qkv_lora.hpp",
+        "include/deep_gemm/experimental/v41f_wv_o_proj.hpp",
+        "include/deep_gemm/fp8_gemm.hpp",
+        "include/deep_gemm/mega_gate.hpp",
+        "include/deep_gemm/mega_mhc.hpp",
+        "include/deep_gemm/mega_moe.hpp",
+        "include/deep_gemm/mqa_logits.hpp",
+        "include/deep_gemm/paged_sparse_mqa_logits.hpp",
+        "include/deepselect/kernel_body.h",
+    }
     for path, entry in manifest["entries"].items():
         text = (out / path).read_text()
         assert entry["original"] == upstream.HASHES[entry["source"]]
@@ -232,9 +249,10 @@ using float8_e4m3_t=uint8_t;
     )
     shim = (ROOT / "tests/host/kv_abi.cpp").read_text()
     if backbone:
-        code += '#define MEGA_BACKBONE 1\n#include "target40/v9_config.hpp"\n'
+        code += '#define MEGA_BACKBONE 1\n#include "target40/v10_config.hpp"\n'
         shim = (
             shim.replace("calls[20]", "calls[1024]")
+            .replace("const QKV& a)", "const QKV& a,uint32_t* slots=nullptr,unsigned epoch=0)")
             .replace(
                 "void join_grid() { ++joins; }",
                 "void record_edge(unsigned); void join_grid(){++joins;record_edge(0);}",
@@ -450,7 +468,26 @@ extern "C" int walk(uint32_t *n,uint32_t *meta,int *owners){
         assert count.max() - count.min() <= 1
 
 
-@pytest.mark.parametrize("policy", [(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0), (3, 0, 1), (3, 1, 1)])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        (0, 0, 0),
+        (1, 0, 0),
+        (2, 0, 0),
+        (3, 0, 0),
+        (3, 0, 1),
+        (3, 1, 1),
+        (3, 1, 1, 1, 0, 0),
+        (3, 1, 1, 2, 0, 0),
+        (3, 1, 1, 2, 64, 0),
+        (3, 1, 1, 2, 32, 0),
+        (3, 1, 1, 2, 32, 1),
+        (3, 1, 1, 2, 32, 2),
+        (3, 1, 1, 2, 64, 2),
+        (3, 1, 1, 1, 32, 2),
+        (3, 1, 1, 1, 64, 1),
+    ],
+)
 def test_backbone_host_abi(package, tmp_path, policy):
     folder = ROOT / "csrc/target40"
     (tmp_path / "backbone.cpp").write_text(pair_source(package, tmp_path, True))
@@ -465,6 +502,9 @@ def test_backbone_host_abi(package, tmp_path, policy):
             "-Ireuse/flash/csrc",
             f"-I{ROOT}/csrc",
             f"-I{folder}",
+            f"-DMEGA_V10_Q={policy[3] if len(policy) > 3 else 0}",
+            f"-DMEGA_V10_W={policy[4] if len(policy) > 3 else 0}",
+            f"-DMEGA_V10_HC={policy[5] if len(policy) > 3 else 0}",
             f"-DMEGA_V9_SYNC={policy[0]}",
             f"-DMEGA_V9_AHEAD={policy[1]}",
             f"-DMEGA_V9_PEAKS={policy[2]}",
@@ -481,7 +521,24 @@ def test_backbone_host_abi(package, tmp_path, policy):
     spec = json.loads((ROOT / "mega/target40/mpmd.json").read_text())["entries"]["mega_backbone40"]
     stages = mpmd.backbone_grid(spec, ahead=bool(policy[1]))
     scopes = mpmd.v9_scopes(stages, policy[0], bool(policy[1]))
-    codes = dict(grid="G", vector="V", cube="C", team="T", retired="R", ticket="K", tail="E", pipe="")
+    q, w, hc = policy[3:] if len(policy) > 3 else (0, 0, 0)
+    if len(policy) > 3:
+        profile = next(k for k, v in mpmd.V10_PROFILES.items() if v == (q, w, hc))
+        scopes = mpmd.v10_scopes(stages, profile)
+    codes = dict(
+        grid="G",
+        vector="V",
+        cube="C",
+        team="T",
+        retired="R",
+        ticket="K",
+        tail="E",
+        pipe="",
+        heads="H",
+        scales="S",
+        rows="I",
+        cols="O",
+    )
     expected = "".join(
         codes[scope] + ("G" if name.endswith(".gate") else "") for name, scope in scopes.items()
     )
@@ -495,6 +552,7 @@ def test_backbone_host_abi(package, tmp_path, policy):
 from mega.check_backbone import replay_host
 path = {str(tmp_path / "backbone.so")!r}
 lib = ctypes.CDLL(path)
+assert lib.mega_v10_policy() == {q * 1000 + w * 10 + hc}
 assert lib.mega_v9_policy() == {policy[0] * 100 + policy[2] * 10 + policy[1]}
 replay_host(path)
 lib.edge_sequence.restype = ctypes.c_char_p
@@ -640,3 +698,53 @@ def test_v9_sync_protocol(package, tmp_path):
         check=True,
     )
     subprocess.run(["./sync"], cwd=tmp_path, check=True, timeout=45)
+
+
+@pytest.mark.parametrize("waves,rows", [(1, 32), (2, 32), (2, 64)])
+def test_v10_skewed_tiles(package, tmp_path, waves, rows):
+    # Compile the actual statements at the load sites. A hidden full barrier
+    # would deadlock under the deliberately asymmetric producers in this test.
+    device.stage(package, tmp_path / "reuse", False)
+    root = tmp_path / "reuse/include"
+    q = (root / "deep_gemm/experimental/v41f_qkv_lora.hpp").read_text()
+    wo = (root / "deep_gemm/experimental/v41f_wv_o_proj.hpp").read_text()
+    hc = (root / "deep_gemm_pod/mega_mhc.hpp").read_text()
+    flash = (tmp_path / "reuse/flash/csrc/ascend_kernels/prefill/sparse/kernel_body.h").read_text()
+
+    def snippet(name, src, begin, end, at=0):
+        i = src.index(begin, at)
+        j = src.index(end, i)
+        (tmp_path / (name + ".inc")).write_text(src[i:j].replace("__aicore__", ""))
+        return j
+
+    snippet("jobs", flash, "auto get_first_job =", "__ubuf__ UnifiedBufferMemoryPlan* ub_buf_ptr")
+    snippet("input", q, "#if MEGA_V10_HC >= 2", "                // Load data and")
+    snippet("arrive", q, "#if MEGA_V10_Q", "                notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty")
+    pos = snippet("lo", flash, "#if MEGA_V10_Q\n", "            asc_copy_gm2l1_nd2nz(")
+    snippet("hi", flash, "#if MEGA_V10_Q == 2", "            asc_copy_gm2l1_nd2nz(", pos)
+    snippet("wv", wo, "#if MEGA_V10_W", "                copy_gm_to_l1(l1a_wv")
+    snippet("hc", hc, "#if MEGA_V10_HC", "            asc_lock(PIPE_MTE2, kUBXBufOffset")
+    assert flash.count("if (!mega_slots)\n#endif\n                            asc_sync_inter_arrive") == 2
+    assert (
+        flash.index("v10::transpose_start")
+        < flash.index("asc_ndim_copy_gm2ub(", flash.index("v10::transpose_start"))
+        < flash.index("v10::transpose_done")
+    )
+    subprocess.run(
+        [
+            "g++",
+            "-std=c++20",
+            "-pthread",
+            "-O2",
+            "-I.",
+            f"-I{ROOT}/csrc",
+            f"-DMEGA_V10_Q={waves}",
+            f"-DMEGA_V10_W={rows}",
+            str(ROOT / "tests/host/v10_sync.cpp"),
+            "-o",
+            "sync",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["./sync"], cwd=tmp_path, check=True, timeout=60)

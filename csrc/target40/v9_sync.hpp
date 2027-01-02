@@ -4,11 +4,15 @@
 namespace mega::v41::v9 {
 // The names describe the producer set, not just who issues a wait.
 // Never reduce the participants of an upstream FFTS event.
-enum Edge { Grid, Vector, Cube, Team, LocalRelease, Ticket, Tail };
+enum Edge { Grid, Vector, Cube, Team, LocalRelease, Ticket, Tail, Heads, Scales, InputRows, OutputCols };
 
 __aicore__ inline unsigned flash_row(unsigned team,unsigned lane) {
-    // Flash runs first job g, then g+GRID_SHAPE, with one head split.
+    // Match the decode iterator. v10 groups adjacent rows in one team.
+#if MEGA_V10_Q || MEGA_V10_W
+    return 2*team+lane;
+#else
     return team+32*lane;
+#endif
 }
 
 template<Edge Kind>
@@ -20,7 +24,20 @@ __aicore__ inline void edge() {
 #ifdef MEGA_KV_HOST
         record_edge(mode);
 #else
-        if constexpr (mode==Cube || mode==LocalRelease) {
+        if constexpr (mode==Scales) {
+            // V->C 3 is free even while Flash drains. Acknowledge on 12
+            // only after BOTH V lanes have retired their Flash credits.
+            // Neither Wo variant seeds C->V 12. Do not send C->V 3 twice.
+            asc_sync_pipe(PIPE_ALL);
+            if ASC_IS_AIC {
+                cross_core_wait_flag_2aiv<PIPE_S>(3);
+                cross_core_set_flag_2aiv<PIPE_S>(12);
+            } else {
+                AscendC::CrossCoreSetFlag<4,PIPE_S>(3);
+                AscendC::CrossCoreWaitFlag<4,PIPE_S>(12);
+            }
+            asc_sync_pipe(PIPE_ALL);
+        } else if constexpr (mode==Cube || mode==LocalRelease || mode==OutputCols) {
             // Wo: only FIX writes y. The AIC has already joined its local
             // AIVs at kODrainSlot. POD: reuse kPayloadRetiredID, which now
             // follows BOTH output stores and local reader retirement.
@@ -37,10 +54,10 @@ __aicore__ inline void edge() {
                 AscendC::CrossCoreWaitFlag<4,PIPE_S>(15);
                 asc_sync_pipe(PIPE_ALL);
             }
-        } else if constexpr (mode==Vector || mode==Team) {
+        } else if constexpr (mode==Vector || mode==Team || mode==Heads || mode==InputRows) {
             // Vector phase ACK 12 avoids the *next* QKV weight / MQA SF
             // free flags (including 3). Team ACK 3 is unused by Flash.
-            constexpr unsigned ack=mode==Vector ? 12 : 3;
+            constexpr unsigned ack=(mode==Vector || mode==InputRows) ? 12 : 3;
             // Vector producers rendezvous before notifying their local Cube.
             // A Team edge has no cross-team dependency. Always acknowledge
             // before a Vector can recycle UB or issue new intra events.

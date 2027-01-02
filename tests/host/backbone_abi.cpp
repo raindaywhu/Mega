@@ -6,17 +6,17 @@ void asc_sync_pipe(int) {}
 namespace mega::v41 {
 using Gate=deep_gemm::mega_gate::layout::KernelArgs<bfloat16_t>;
 using HC=deep_gemm::layout::mega_mhc::KernelArgs;
-unsigned scope[7];
+unsigned scope[11];
 char sequence[400];
 unsigned edges;
 extern "C" const char* edge_sequence() { sequence[edges]=0; return sequence; }
 void record_edge(unsigned mode) {
     ++scope[mode];
-    assert(edges<399 && mode<7);
-    sequence[edges++]="GVCTRKE"[mode];
+    assert(edges<399 && mode<11);
+    sequence[edges++]="GVCTRKEHSIO"[mode];
 }
-void flash_stage_b64(Flash::Params in, Flash::AuxParams) { p[layer]=in; }
-void wo_stage_b64(Flash::Params,Wo wo) { w[layer++]=wo; }
+void flash_stage_b64(Flash::Params in, Flash::AuxParams,uint32_t* s,unsigned epoch) { assert(s && epoch==layer+1); p[layer]=in; }
+void wo_stage_b64(Flash::Params,Wo wo,uint32_t* s,unsigned epoch) { assert(s && epoch==layer+1); w[layer++]=wo; }
 uintptr_t* rows;
 unsigned width,rank,projections,exps,gates,online_count,first_count,reuses,engram,full_c1,refreshes;
 uintptr_t* row(int l) { return rows+l*width; }
@@ -76,7 +76,8 @@ template<bool Row> void hc_b64(const HC& h) {
     assert(h.norm_args.y_bf16.addr==v[33] && h.norm_args.y_fp8.addr==row(layer)[kv::backbone::EXTRA_COUNT]);
     ++projections;
 }
-void hc_expert_b64(const PodHC& h) {
+void hc_expert_b64(const PodHC& h,uint32_t* s=nullptr,unsigned epoch=0) {
+    if (MEGA_V10_HC) assert(uintptr_t(s)==row(exps)[kv::READ_IDS] && epoch==exps+1);
     auto v=expert(exps);
     assert(layer==exps+1 && h.gm_layer_input.addr==uintptr_t(w[exps].y));
     assert(h.gm_residual.addr==v[29] && h.gm_shifted_prev_mix.addr==v[30]);
