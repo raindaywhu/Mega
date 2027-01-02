@@ -643,6 +643,63 @@ def dg_stage(src, name, arg, repo="deepgemm"):
 POD_STAGES = {"mega_mhc.hpp": "mega_mhc_dual_stage", "mega_moe.hpp": "mega_moe_a4_stage"}
 
 
+def pod_defer_clear(src, *, restore=False):
+    """Retire native EP8 counts by peer after all receiver prefixes are published."""
+
+    def edit(text, old, new):
+        # Offline controls undo only these exact edits, then verify the source lock.
+        return once(text, new, old) if restore else once(text, old, new)
+
+    anchor = "    constexpr bool kSlots = kUseSlotTable<kWorkspace, kLowLatency>;"
+    src = edit(
+        src,
+        anchor,
+        anchor
+        + """
+#if defined(MEGA_BACKBONE) && !MEGA_POD_PACKED_COMBINE && !MEGA_POD_COMBINE_URMA
+    constexpr bool kDeferredClear = !kLowLatency && kConfig.native_a4 &&
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff && kConfig.num_ranks == 8 &&
+        kConfig.num_experts == 384 && kConfig.num_shared_experts == 1 &&
+        kConfig.num_max_tokens_per_rank == 64 && kConfig.num_topk == 6 &&
+        kConfig.hidden == 5120 && kConfig.intermediate_hidden == 2304;
+#else
+    constexpr bool kDeferredClear = false;
+#endif""",
+    )
+    src = edit(
+        src,
+        "                *recv_count_ptr = 0;",
+        "                if constexpr (!kDeferredClear) *recv_count_ptr = 0;",
+    )
+    anchor = "        alignas(32) __ubuf__ uint32_t ub_expert_src_m_end["
+    return edit(
+        src,
+        anchor,
+        """        if constexpr (kDeferredClear) {
+            // All 32 receiver prefixes are visible. Clear exactly the live words
+            // for the peer this team's AIV1 will release, even on an empty rank.
+            if (core_idx < kConfig.num_ranks && thread_idx < kNumExpertsPerRank) {
+                const uint32_t source = (rank_idx + core_idx) % kConfig.num_ranks;
+                __gm__ volatile uint32_t* word = kWorkspace.expert_recv_count.get_ptr(buffer,
+                    meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(source, thread_idx));
+                *word = 0;
+            }
+        }
+"""
+        + anchor,
+    )
+
+
+def pod_reference_comm(text):
+    """Recover the locked control before checks that use original line numbers."""
+    if "kDeferredClear" not in text:
+        return text
+    control = pod_defer_clear(text, restore=True)
+    if pod_defer_clear(control) != text:
+        raise ValueError("unexpected POD deferred clear transform")
+    return control
+
+
 def pod_header(src, name):
     # The upstream package build renames includes and C++ namespaces. Isolate
     # the JIT switches as well so A8 and A4 can coexist in one translation unit.
@@ -860,7 +917,9 @@ def generate(bank):
         text = add(
             "include/deep_gemm_pod/" + name,
             "pod/" + DG_ROOT + name,
-            lambda src, name=name: pod_header(src, name),
+            lambda src, name=name: pod_header(
+                pod_defer_clear(src) if name == "comm/mega_moe.hpp" else src, name
+            ),
         )
         todo.update(set(re.findall(r'^\s*#include [<"]deep_gemm_pod/([^>"]+)[>"]', text, re.M)) - seen)
 
