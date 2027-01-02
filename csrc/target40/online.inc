@@ -40,7 +40,22 @@ KV_VF void clear(Buffer workspace,unsigned b) {
 // Accept whole 512-row score tiles before warmup. Thereafter retain only
 // keys above the running kth. An additional compacted tail can only improve
 // the threshold, so filtering with the last threshold cannot lose a winner.
-KV_VF void feed(Local w,KV_UB const uint16_t* scores,unsigned base,unsigned size,bool fresh) {
+KV_VF void feed(Local w,KV_UB const uint16_t* scores,unsigned base,unsigned size,bool fresh,
+                KV_GM uint16_t* peaks) {
+    // The pinned scheduler never splits an eight-token group across tiles.
+    // L20 reuses the same BF16 values for exact token and block ranking.
+    if (peaks) {
+        KV_FOR(i,64) {
+            unsigned start=i*8;
+            if (start<size) {
+                uint16_t best=scores[start];
+                for (unsigned j=start+1;j<start+8 && j<size;++j)
+                    if (order_key(scores[j])>order_key(best)) best=scores[j];
+                peaks[base/8+i]=best;
+            }
+        }
+        KV_SYNC();
+    }
     unsigned n=fresh ? 0u : unsigned(w[2048]);
     KV_SYNC();
     if (fresh) {

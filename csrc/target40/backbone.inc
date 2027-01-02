@@ -47,9 +47,9 @@ KV_FN void sort_desc(online::Local w) {
 
 // Top2048 of maxima, not blocks that happen to contain the top 512 tokens.
 // A final logical sort makes a selected partial block the very last one.
-KV_VF void candidates(Table t,unsigned b,unsigned pages,unsigned stride,online::Local w) {
+KV_VF void candidates(Table t,unsigned b,unsigned pages,unsigned stride,online::Local w,bool compact) {
     unsigned n=ptr<unsigned>(t,LENGTH)[b], count=(n+7)/8;
-    auto* logits=ptr<uint16_t>(t,LOGITS)+b*stride;
+    auto* logits=ptr<uint16_t>(t,LOGITS)+b*(compact ? stride/8 : stride);
     auto* blocks=ptr<int>(t,BLOCKS)+b*2048;
     if (count>2048) {
         KV_FOR(i,2048) w[i]=0;
@@ -58,7 +58,9 @@ KV_VF void candidates(Table t,unsigned b,unsigned pages,unsigned stride,online::
             KV_FOR(i,2048) {
                 unsigned id=base+i;
                 uint64_t best=0;
-                for (unsigned j=id*8;j<n && j<id*8+8;++j) {
+                if (compact) {
+                    if (id<count) best=online::candidate(logits[id],id);
+                } else for (unsigned j=id*8;j<n && j<id*8+8;++j) {
                     auto v=online::candidate(logits[j],id);
                     if (v>best) best=v;
                 }
@@ -118,6 +120,10 @@ KV_VF void lookup(Table t,unsigned b,unsigned slot,KV_UB unsigned* slots) {
         unsigned p=(id*2654435761u)>>20;
         for (unsigned k=0;k<4096 && tags[p]!=-1 && unsigned(tags[p])!=id;++k) p=(p+1)&4095u;
         bool ok=unsigned(tags[p])==id;
+        if (ok && ptr<int>(t,PACKED_MX)[1]) {
+            p=unsigned(tags[4096+p]);
+            ok=p<1536 && p<unsigned(ptr<int>(t,PACKED_MX)[2]);
+        }
         ptr<int>(t,ERROR)[(slot*64+b)*24+head]=ok || blocked ? 0 : int(id+1);
         slots[head]=ok && !blocked ? p : 4096u;
     }

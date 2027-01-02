@@ -2,16 +2,36 @@
 #include "hc.hpp"
 #include "ep8_w4a4.hpp"
 #include "chain_bind.hpp"
+#ifdef MEGA_BACKBONE
+#include "target40/v9_sync.hpp"
+#endif
 
 namespace mega::v41 {
 __aicore__ inline void run_expert(const ExpertLayer& e,ResidualState state,uintptr_t wo,
-                                  uintptr_t trace_ids=0,uintptr_t trace_weights=0) {
+                                  uintptr_t trace_ids=0,uintptr_t trace_weights=0,
+                                  __gm__ uint32_t* ready=nullptr,unsigned epoch=0) {
     Gate gate{};
     const auto hc=expert_args(e,state,wo,gate);
     hc_expert_b64(hc);
-    join_grid();
-    gate_b64<true>(gate);
-    join_grid();
+#ifdef MEGA_BACKBONE
+    if (ready) {
+        if constexpr (MEGA_V9_SYNC>=2) {
+            v9::edge<v9::Ticket>();
+            v9::publish(ready,epoch);
+            gate_b64<true>(gate,ready,epoch);
+        } else {
+            v9::edge<v9::Vector>();
+            gate_b64<true>(gate);
+        }
+        // POD consumes all BF16 routes, FP4 activations and their scales.
+        v9::edge<v9::Vector>();
+    } else
+#endif
+    {
+        join_grid();
+        gate_b64<true>(gate);
+        join_grid();
+    }
 #if defined(MEGA_BACKBONE) || defined(MEGA_KV_HOST)
     if (trace_ids) {
         if ASC_IS_AIV {
@@ -25,7 +45,11 @@ __aicore__ inline void run_expert(const ExpertLayer& e,ResidualState state,uintp
     // Only the POD stage owns peer progress. A grid join is local to this rank.
     ep8_w4a4<false>(reinterpret_cast<__gm__ bfloat16_t*>(e.moe),
         reinterpret_cast<__gm__ int32_t*>(e.stats),e.weights,64,10.f,e.sym,nullptr,0.f);
-    join_grid();
+#if defined(MEGA_BACKBONE) && MEGA_V9_SYNC==3
+    if (ready) v9::edge<v9::LocalRelease>();
+    else
+#endif
+        join_grid();
 }
 
 __aicore__ inline void post_wo(const ExpertLayer& e,ResidualState state,uintptr_t wo,

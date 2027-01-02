@@ -39,6 +39,7 @@ def vf(tmp_path_factory):
     p, n = ct.c_void_p, ct.c_uint
     for func, args in [
         (obj.blocks, [p, n, n]),
+        (obj.dual, [p, n, n, p]),
         (obj.select_sparse, [p, n, n]),
         (obj.engram, [p, n]),
         (obj.hc_tail, [p] * 6 + [n]),
@@ -68,7 +69,7 @@ def test_sparse_descriptors():
                 assert (out & 65535, out >> 16) == (j * 512, 512) and not any(tail)
 
 
-@pytest.mark.parametrize("length", [0, 1, 511, 512, 513, 16384, 16385, 32763, 65537, 524288])
+@pytest.mark.parametrize("length", [0, 1, 511, 512, 513, 16384, 16385, 32763, 65537, 131072, 524288])
 def test_select_blocks_and_restore(vf, length):
     stride = max(512, (length + 511) // 512 * 512)
     pages = stride // 64
@@ -77,6 +78,7 @@ def test_select_blocks_and_restore(vf, length):
     d = dict.fromkeys(range(28), dummy)
     d[7] = torch.tensor([length], dtype=I32)
     d[9] = torch.arange(pages - 1, -1, -1, dtype=I32)
+    d[15] = torch.tensor([0, 0, 1, 0], dtype=I32)
     d[19] = torch.full((stride,), float("nan"), dtype=BF)
     d[20] = torch.empty(512, dtype=I32)
     d[21] = torch.empty_like(d[20])
@@ -97,6 +99,18 @@ def test_select_blocks_and_restore(vf, length):
     def mapped(x):
         return (pages - 1 - x // 64) * 64 + x % 64
 
+    # Poison the old full plane. The online path can touch only ceil(n/8)
+    # entries and must reproduce both independent stable rankings.
+    ext["blocks"].fill_(-2)
+    d[19].fill_(float("nan"))
+    vf.dual(ptr, pages, stride, dense.data_ptr())
+    assert torch.equal(d[19][: len(peaks)], peaks)
+    assert d[19][len(peaks) :].isnan().all()
+    assert torch.equal(ext["blocks"][0], expected)
+    top = dense.argsort(descending=True, stable=True)[:512]
+    for k, target in [(20, top), (21, mapped(top))]:
+        assert torch.equal(d[k], torch.nn.functional.pad(target, (0, 512 - len(target)), value=-1))
+    assert d[27].item() == len(top)
     assert torch.equal(ext["starts"][0], mapped(expected.clamp_min(0) * 8))
     logical = (ids[:, None] * 8 + torch.arange(8)).flatten()
     logical = logical[logical < length]
@@ -176,10 +190,19 @@ def test_engram_and_final(vf):
         moduli=torch.full((24,), 1009, dtype=I32),
         fetch=fetch,
     )
-    cache = cached_rows(token, hist, mask.int(), config, "cpu")
+    cached_rows(token, hist, mask.int(), config, "cpu")
     with pytest.raises(ValueError, match="reordered"):
         cached_rows(token, hist, mask.int(), {**config, "fetch": lambda ids: fetch(ids.flip(0))}, "cpu")
-    ext.update(cache, token=token, history=hist.clone(), mask=mask.int())
+    from mega.target40.backbone import EngramWindow
+
+    w = EngramWindow(config)
+    compact = w.load(token, hist, mask.int(), "cpu")
+    n = len(w.ids)
+    assert w.fetched == n and w.hits == 0
+    before = compact["codes"].data_ptr()
+    w.load(token, hist, mask.int(), "cpu", compact)
+    assert w.fetched == 0 and w.hits == n and compact["codes"].data_ptr() == before
+    ext.update(compact, token=token, history=hist.clone(), mask=mask.int())
     ptr = table(dict.fromkeys(range(28), token), ext)
     vf.engram(ptr, 1)
     for b in range(64):
@@ -191,7 +214,9 @@ def test_engram_and_final(vf):
             expected = (codes.float() / 128).flatten() * (not mask[b])
             assert torch.equal(ext["emb"][b, j * 2048 : (j + 1) * 2048], expected)
     assert not ext["error"][1].any()
-    ext["tags"].fill_(-1)
+    w.load(token, hist, torch.ones_like(token), "cpu", compact)
+    assert w.fetched == w.hits == 0 and (ext["tags"] == -1).all()
+    # The previous payload remains allocated but its tags are retired.
     vf.engram(ptr, 0)
     assert torch.equal(ext["error"][0].ne(0).all(1), ~mask)
 
@@ -224,7 +249,7 @@ def test_engram_and_final(vf):
     assert torch.equal(ext["history"], torch.cat([token[:, None], hist[:, :2]], 1))
 
 
-def test_v8_stage_lifetimes():
+def test_v9_stage_lifetimes():
     import json
 
     from rsi import mpmd
@@ -236,6 +261,25 @@ def test_v8_stage_lifetimes():
     assert edges["L24.score"]["L20.key"] == "L20.pack" and edges["L36.score"]["compact"] == "L24.score"
     assert edges["L14.inject"]["moe"] == "L13.ep8" and edges["collapse"]["state"] == "L39.ep8"
     assert len(stages) == 319
+    assert edges["L14.inject"]["future"] == "L14.engram"
+    assert list(edges).index("L14.engram") < list(edges).index("L1.engram")
+    for policy, ahead, expected in (
+        (0, False, 319),
+        (1, False, 302),
+        (2, False, 262),
+        (3, False, 222),
+        (3, True, 220),
+    ):
+        program = mpmd.backbone_grid(spec, ahead=ahead)
+        scopes = mpmd.v9_scopes(program, policy, ahead)
+        assert sum(v in ("grid", "cube", "vector") for v in scopes.values()) == expected
+        for tile in (64, 128):
+            assert mpmd.v9_visibility(program, scopes, tile) == (
+                40 * 4 * (384 // tile) * 10 if policy >= 2 else 0
+            )
+    for name in ("L2.pack", "L1.wo", "L14.score", "L20.select", "L38.ep8", "L39.expert_hc"):
+        with pytest.raises(ValueError, match="unpublished|missing stripe"):
+            mpmd.v9_visibility(stages, {**scopes, name: "pipe"})
     for layer in range(2, 40):
         src = min(20, 2 + 6 * ((layer - 2) // 6))
         assert edges[f"L{layer}.flash"][f"L{src}.long"] == f"L{src}.pack"
@@ -244,7 +288,10 @@ def test_v8_stage_lifetimes():
         mpmd.backbone_grid({**spec, "layers": 39})
 
 
-def test_packed_lookup_hands_column_scales_to_projection(vf):
+@pytest.mark.parametrize("compact", [False, True])
+def test_packed_lookup_hands_column_scales_to_projection(vf, compact):
+    from mega.target40.backbone import EngramWindow
+
     token = torch.arange(64, dtype=I32)
     hist = (torch.arange(192, dtype=I32) * 13).view(64, 3)
     mask = torch.zeros(64, dtype=I32)
@@ -263,7 +310,17 @@ def test_packed_lookup_hands_column_scales_to_projection(vf):
         origins=torch.arange(24, dtype=I32) * 1031,
     )
     ext = alloc(EXT, "cpu")
-    ext.update(token=token, mask=mask, history=hist, **cached_rows(token, hist, mask, table_config, "cpu"))
+    if compact:
+        window = EngramWindow(table_config)
+        cache = window.load(token, hist, mask, "cpu")
+        foreign = token.clone()
+        foreign[:16] += 1
+        window.load(foreign, hist, mask, "cpu", cache)
+        window.load(token, hist, mask, "cpu", cache)
+        assert window.hits and window.fetched
+    else:
+        cache = cached_rows(token, hist, mask, table_config, "cpu")
+    ext.update(token=token, mask=mask, history=hist, **cache)
     ptr = table(dict.fromkeys(range(28), token), ext)
     vf.engram(ptr, 1)
     data = ext["emb"].view(torch.uint8).flatten()[: 64 * 6144].view(64, 6144)
@@ -312,6 +369,10 @@ def test_rank_group_cannot_mix_synthetic_and_reference():
         validate("golden", records, "a")
     with pytest.raises(ValueError):
         validate("ep8", records[:7], "a")
+    records[-1]["schedule"] = dict(sync=3, peaks=1, ahead=1, window=1)
+    with pytest.raises(ValueError, match="mixed v9"):
+        validate("ep8", records, "a")
+    records = group()
     records[-1]["cases"][4]["output_sha256"] = "wrong"
     with pytest.raises(ValueError):
         validate("ep8", records, "a")
@@ -544,3 +605,20 @@ def test_cache_bytes_use_physical_pages_and_separate_scale_plane():
     got["index_step"][1, 5, 67] ^= 1
     with pytest.raises(AssertionError, match="L8 index_step differs at request 5"):
         golden.check_cache_layer(8, got, ref)
+
+
+def test_profile_ladder(tmp_path):
+    import os
+    import shutil
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(ROOT / "scripts/v9.sh", scripts / "v9.sh")
+    (scripts / "v8.sh").write_text(
+        'echo "$MEGA_V9_SYNC$MEGA_V9_PEAKS$MEGA_V9_AHEAD$MEGA_V9_WINDOW"\n[[ $MEGA_V9_PROFILE != "${STOP:-}" ]]\n'
+    )
+    cmd = ["bash", str(scripts / "v9.sh"), "ep8", "matrix"]
+    profiles = ["0000", "1000", "2000", "3000", "3100", "3110", "3111"]
+    assert subprocess.check_output(cmd, text=True).splitlines() == profiles
+    stopped = subprocess.run(cmd, text=True, capture_output=True, env={**os.environ, "STOP": "gate"})
+    assert stopped.returncode and stopped.stdout.splitlines() == profiles[:3]

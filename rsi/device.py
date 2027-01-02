@@ -48,6 +48,47 @@ def dg_stage(src, name, arg, repo="deepgemm"):
     else:
         src = once(src, prefix, stage)
     src = once(src, "    asc_init();", "    // Caller owns one-time initialization.")
+    if name == "mega_gate_impl":
+        src = once(
+            src,
+            stage + "const " + arg + "& layer_args)",
+            stage + "const " + arg + "& layer_args, __gm__ uint32_t* ready=nullptr, uint32_t epoch=0)",
+        )
+        # Keep the original load order in all diagnostics. The backbone may
+        # issue independent B loads before waiting for two 8-row A stripes.
+        load_a = "                    copy_gm_to_l1(l1a[l1_stage_idx], a.index(0, k_idx), actual_m, actual_k, kL2CtrlA);"
+        load_b = "                    copy_gm_to_l1(l1b[l1_stage_idx], b.index(0, k_idx), actual_n, actual_k, kL2CtrlB);"
+        original = load_a + "\n" + load_b
+        src = once(
+            src,
+            original,
+            """#if defined(MEGA_BACKBONE) && MEGA_V9_SYNC>=2
+                    static_assert(BLOCK_M==16 && BLOCK_K==256 && SHAPE_K==5120);
+                    if (ready) {
+    """
+            + load_b
+            + """
+                        if (k_idx%1024==0) {
+                            const auto start=uint64_t(asc_get_system_cycle());
+                            for (uint32_t half_m=0; half_m<2; ++half_m) {
+                                const uint32_t slot=(m_idx/8+half_m)*5+k_idx/1024;
+                                while (asc_load_dev(ready+32*slot)!=epoch) {
+                                    if (uint64_t(asc_get_system_cycle())-start>=60000000000ull) trap();
+                                }
+                            }
+                            asc_sync_data_barrier(DSB_DDR);
+                        }
+    """
+            + load_a
+            + """
+                    } else
+#endif
+                    {
+"""
+            + original
+            + """
+                    }""",
+        )
     if name == "v41f_wv_o_proj_kernel":
         # Separate both the host argument type and device constants/helpers.
         src = src.replace("deep_gemm::experimental", "deep_gemm::mega_wo")
@@ -69,6 +110,16 @@ def pod_header(src, name):
     src = re.sub(r"\bdeep_gemm\b", "deep_gemm_pod", src)
     src = re.sub(r"\bDEEP_GEMM_(NATIVE_A4|COMBINE_URMA|PACKED_COMBINE)\b", r"MEGA_POD_\1", src)
     if name == "mega_moe.hpp":
+        # Reuse the existing AIC join after both readers have retired.
+        # Publish output stores too, before either AIV releases cleanup.
+        src = once(
+            src,
+            "    // Handoff read retirement without waiting for the final output stores.",
+            """#if defined(MEGA_BACKBONE) && MEGA_V9_SYNC==3
+    asc_sync_pipe(PIPE_ALL);
+    asc_sync_data_barrier(DSB_DDR);
+#endif""",
+        )
         # Match the non-LL native branch of the pinned JIT including MTE combine.
         src = once(
             src,
@@ -133,6 +184,17 @@ def online_mqa(src):
         "kPageSize, kUseAscendKVLayout, decltype(make_scheduler)>",
         "kPageSize, kUseAscendKVLayout, decltype(make_scheduler), kOnline>",
     )
+    src = once(
+        src,
+        "    const MakeScheduler& make_scheduler\n",
+        "    const MakeScheduler& make_scheduler, __gm__ uint16_t* block_peaks=nullptr\n",
+    )
+    tail = "    __gm__ uint32_t* indices, __gm__ uint32_t* metadata\n"
+    src = once(src, tail, tail.rstrip() + ", __gm__ uint16_t* block_peaks=nullptr\n")
+    call = (
+        "decltype(make_scheduler), kOnline>(\n        q, kv, sf_q, sf_kv, weights, logits, make_scheduler"
+    )
+    src = once(src, call + ");", call + ", block_peaks);")
     init = """        constexpr uint32_t tail = aligned(ub_sf_kv.offset(kNumSFUBStages), 256u);
         static_assert(!kOnline || (kIsPaged && kIsFP4 && SPLIT_KV==512 && kNumHeads==32 && kNumScoreStages==3
                       && tail + ::mega::v41::kv::online::Scratch <= kUBBudgetBytes));
@@ -167,7 +229,8 @@ def online_mqa(src):
                     current = d.q_idx;
                     const auto row = ub_logits[logits_batch_idx*kNumScoreStages+i].ptr();
                     asc_vf_call<::mega::v41::kv::online::feed>(dim3(256,1,1), winners,
-                        reinterpret_cast<__ubuf__ const uint16_t*>(row), d.kv_idx, d.actual_kv, fresh);
+                        reinterpret_cast<__ubuf__ const uint16_t*>(row), d.kv_idx, d.actual_kv, fresh,
+                        block_peaks ? block_peaks+uint64_t(d.q_idx)*(logits.stride_outer/8) : nullptr);
                     asc_sync_pipe(PIPE_ALL);
                 }
                 logits_batch_idx ^= 1;
@@ -613,6 +676,16 @@ def main():
                 source = f"build/reuse/{name}.asc" if name == "select_probe" else f"csrc/{name}.asc"
                 command = remote.build_args(Path(root), source, tmp, reuse=True)
                 if name == "backbone40":
+                    for var, default in (
+                        ("MEGA_V9_SYNC", "3"),
+                        ("MEGA_V9_PEAKS", "1"),
+                        ("MEGA_V9_AHEAD", "1"),
+                    ):
+                        option = os.getenv(var, default)
+                        if option not in (("0", "1", "2", "3") if var == "MEGA_V9_SYNC" else ("0", "1")):
+                            parser.error(f"invalid {var}={option}")
+                        command.insert(1, f"-D{var}={option}")
+                        print(var, option, flush=True)
                     for var, default, control, define in (
                         ("MEGA_GATE_N", "64", "128", "MEGA_GATE_N128"),
                         ("MEGA_GAIN_TEAMS", "4", "1", "MEGA_GAIN_SINGLE"),

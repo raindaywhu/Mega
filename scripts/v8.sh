@@ -18,9 +18,18 @@ if [[ $mode != build ]]; then
         flock -n "$fd" || { echo "RSI device $id busy" >&2; exit 3; }
     done
 fi
-log=$(mktemp -d "results/v8-$mode-XXXXXXXX")
+# Direct v8 invocation retains the all-grid control.
+label=v8
+if [[ -z ${MEGA_V9_PROFILE:-} ]]; then
+    export MEGA_V9_SYNC=0 MEGA_V9_PEAKS=0 MEGA_V9_AHEAD=0 MEGA_V9_WINDOW=0
+else
+    [[ $MEGA_V9_PROFILE =~ ^(grid|directed|gate|pod|peaks|ahead|full)$ ]] || exit 2
+    label=v9-$MEGA_V9_PROFILE
+fi
+log=$(mktemp -d "results/$label-$mode-XXXXXXXX")
 echo "Output $log"
 exec > >(tee "$log/output.log") 2>&1
+echo "$label sync=$MEGA_V9_SYNC peaks=$MEGA_V9_PEAKS ahead=$MEGA_V9_AHEAD window=$MEGA_V9_WINDOW"
 git rev-parse HEAD
 git status --short
 python3 rsi/upstream.py audit

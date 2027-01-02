@@ -13,6 +13,8 @@ struct alignas(32) Record {
     ExpertLayer expert;
     ResidualState init;
     uintptr_t zero,engram_w,trace_ids,trace_weights;
+    kv::Table future_table;
+    uintptr_t future_weight;
 };
 constexpr unsigned Words=sizeof(Record)/sizeof(uint32_t);
 struct Encoded { uint32_t data[Words]; };
@@ -20,26 +22,40 @@ static_assert(sizeof(Encoded)==sizeof(Record) && __is_trivially_copyable(Record)
 
 __aicore__ inline unsigned row_id() { return asc_get_block_idx()*2+asc_get_sub_block_id(); }
 
+__aicore__ inline void engram_project(kv::Table t,uintptr_t weight) {
+    if (reinterpret_cast<__gm__ const int*>(t[PACKED_MX])[0]) engram_mx_b64(t,weight);
+    else project_b64<25600,6144>({{6144,t[EMB]},{6144,weight},{25600,t[EPROJ]}});
+}
+
 __aicore__ inline void pre_attention(const Record& rec,unsigned l,ResidualState src,uintptr_t x) {
     const auto& a=rec.attn;
     const auto& q=a.layers[0].qkv;
     const auto& h=rec.expert.projection;
     auto t=a.table;
     if (l==1 || l==14) {
-        if ASC_IS_AIV {
-            asc_vf_call<lookup>(dim3(256,1,1),t,row_id(),unsigned(l==14),
-                                reinterpret_cast<__ubuf__ unsigned*>(1024));
+        if (l==1 || !MEGA_V9_AHEAD) {
+            if ASC_IS_AIV {
+                auto* scratch=reinterpret_cast<__ubuf__ unsigned*>(1024);
+                asc_vf_call<lookup>(dim3(256,1,1),t,row_id(),unsigned(l==14),scratch);
+                if constexpr (MEGA_V9_AHEAD) {
+                    asc_sync_pipe(PIPE_ALL);
+                    asc_vf_call<lookup>(dim3(256,1,1),rec.future_table,row_id(),1u,scratch);
+                }
+            }
+            v9::edge<v9::Vector>();
+            if constexpr (MEGA_V9_AHEAD) {
+                engram_project(rec.future_table,rec.future_weight);
+                v9::edge<v9::Team>();
+            }
+            engram_project(t,rec.engram_w);
+            v9::edge<v9::Vector>();
         }
-        join_grid();
-        if (kv::ptr<int>(t,PACKED_MX)[0]) engram_mx_b64(t,rec.engram_w);
-        else project_b64<25600,6144>({{6144,t[EMB]},{6144,rec.engram_w},{25600,t[EPROJ]}});
-        join_grid();
         if ASC_IS_AIV {
             asc_vf_call<inject>(dim3(256,1,1),t,row_id(),reinterpret_cast<BF>(src.residual),
                 reinterpret_cast<BF>(x),reinterpret_cast<FP>(src.post),reinterpret_cast<FP>(src.comb),
                 reinterpret_cast<kv::Scratch>(1024));
         }
-        join_grid();
+        v9::edge<v9::Vector>();
         // Keep the delayed FFN pre. The residual already includes its
         // previous FFN post and the current Engram contribution.
         src={t[MATERIAL],src.pre,rec.init.post,rec.init.comb};
@@ -49,55 +65,74 @@ __aicore__ inline void pre_attention(const Record& rec,unsigned l,ResidualState 
         64,{0},{0},0,0,{5120,h.bf16},{5120,reinterpret_cast<uintptr_t>(q.x)},
         {80,reinterpret_cast<uintptr_t>(q.x_sf)},64};
     hc_b64<false>(shifted_args<HC>(h,src,x,n));
-    join_grid();
+    v9::edge<v9::Vector>();
 }
 
-__aicore__ inline void c1_index(const AttentionPair& a,unsigned l) {
+__aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial) {
     auto t=a.table;
-    const auto& s=a.score;
+    auto s=a.score;
     const auto& q=a.layers[0].qkv;
     unsigned pitch=a.p.stride_extra_kv_block, stride=s.logits.stride_outer;
-    if (l==20) project_b64<544,5120>(a.c2);
+    bool online=l<20 || (MEGA_V9_PEAKS && l==20);
+    // QKV and projection read the same normalized source. Their outputs
+    // are disjoint. Only local scratch/events are recycled here.
+    v9::edge<v9::Team>();
+    if (l<20) c2_b64(a.c2);
+    else if (l==20) project_b64<544,5120>(a.c2);
     else project_b64<32,5120>(a.c2);
-    join_grid();
+    v9::edge<v9::Grid>();
+    auto scratch=reinterpret_cast<kv::Scratch>(1024);
     if ASC_IS_AIV {
-        asc_vf_call<index_row>(dim3(256,1,1),t,row_id(),s.table_stride,pitch,unsigned(s.page_bytes),
-            reinterpret_cast<__gm__ const float*>(a.c2.projection.addr),
-            reinterpret_cast<__gm__ const uint16_t*>(q.q),q.cos_sin,q.positions,l==20,
-            reinterpret_cast<kv::Scratch>(1024));
+        if (online) asc_vf_call<kv::online::clear>(dim3(256,1,1),partial,row_id());
+        auto* proj=reinterpret_cast<__gm__ const float*>(a.c2.projection.addr);
+        auto* query=reinterpret_cast<__gm__ const uint16_t*>(q.q);
+        if (l<20)
+            asc_vf_call<kv::publish_row>(dim3(256,1,1),t,row_id(),s.table_stride,pitch,
+                unsigned(s.page_bytes),q.eps_hi,scratch,proj,query,q.cos_sin,q.positions);
+        else
+            asc_vf_call<index_row>(dim3(256,1,1),t,row_id(),s.table_stride,pitch,unsigned(s.page_bytes),
+                proj,query,q.cos_sin,q.positions,l==20,scratch);
     }
-    join_grid();
-    if (l==20) index_score<true,64,false>(s);
+    v9::edge<v9::Vector>();
+    if (online) {
+        auto* peaks=l==20 ? reinterpret_cast<__gm__ uint16_t*>(s.logits.addr) : nullptr;
+        s.logits.addr=reinterpret_cast<uintptr_t>(partial);
+        index_score_online(s,peaks);
+    } else if (l==20) index_score<true,64,false>(s);
     else if (l==24) sparse_b64<true>(s,t);
     else sparse_b64<false>(s,t);
-    join_grid();
+    v9::edge<v9::Vector>();
     if ASC_IS_AIV {
         auto* tmp=reinterpret_cast<__ubuf__ uint32_t*>(1024);
+        auto work=reinterpret_cast<kv::online::Local>(tmp);
+        const unsigned b=MEGA_V9_SYNC==0 ? row_id() : v9::flash_row(asc_get_block_idx(),asc_get_sub_block_id());
+        if (online)
+            asc_vf_call<kv::online::finish>(dim3(256,1,1),t,b,s.table_stride,partial,work);
+        else if (l==20)
+            asc_vf_call<kv::select_lean>(dim3(256,1,1),t,b,s.table_stride,pitch,stride,tmp);
+        else asc_vf_call<restore>(dim3(256,1,1),t,b,s.table_stride,stride,tmp);
         if (l==20) {
-            asc_vf_call<kv::select_lean>(dim3(256,1,1),t,row_id(),s.table_stride,pitch,stride,tmp);
             asc_sync_pipe(PIPE_ALL);
-            asc_vf_call<candidates>(dim3(256,1,1),t,row_id(),s.table_stride,stride,
-                                    reinterpret_cast<kv::online::Local>(tmp));
-        } else asc_vf_call<restore>(dim3(256,1,1),t,row_id(),s.table_stride,stride,tmp);
+            asc_vf_call<candidates>(dim3(256,1,1),t,b,s.table_stride,stride,work,online);
+        }
     }
-    join_grid();
+    v9::edge<v9::Team>();
 }
 
 __aicore__ inline void layer_attention(const AttentionPair& a,unsigned l,Partial partial) {
-    if (l==2 || l==8 || l==14) {
-        // C2: online stable Top512, including the no-append path.
-        attention_v7_layer<true>(a,0,partial);
-        return;
-    }
     const auto& z=a.layers[0];
-    const bool index=l>=20 && !(l%4);
-    if (index) qkv_index_b64(z.qkv);
-    else qkv_b64(z.qkv);
-    join_grid();
-    if (index) c1_index(a,l);
-    // L0/1 bind dedicated zero lengths. Every other consumer reads
-    // selection from the previous refresh, but always writes private SWA.
-    flash_wo_b64(a.p,a.aux,z.wo);
+    if (l==2 || l==8 || l==14 || (l>=20 && !(l%4))) {
+        qkv_index_b64(z.qkv);
+        refresh(a,l,partial);
+    } else {
+        qkv_b64(z.qkv);
+        v9::edge<v9::Grid>();
+    }
+    flash_stage_b64(a.p,a.aux);
+    // Includes the distributed scale transpose and the Flash credit drain.
+    v9::edge<v9::Grid>();
+    wo_stage_b64(a.p,z.wo);
+    v9::edge<v9::Cube>();
 }
 
 __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial partial) {
@@ -110,12 +145,16 @@ __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial par
         #pragma unroll 1
         for (unsigned i=0;i<Words;++i) raw.data[i]=records[l*Words+i];
         const Record rec=__builtin_bit_cast(Record,raw);
-        if (l==0) { state=rec.init; x=rec.zero; }
+        auto* ready=reinterpret_cast<__gm__ uint32_t*>(rec.attn.table[kv::READ_IDS]);
+        if (l==0) {
+            state=rec.init; x=rec.zero;
+            v9::publish(ready,0);
+        }
         pre_attention(rec,l,state,x);
         layer_attention(rec.attn,l,partial);
         const auto& e=rec.expert;
         run_expert(e,e.projection.next,reinterpret_cast<uintptr_t>(rec.attn.layers[0].wo.y),
-                   rec.trace_ids,rec.trace_weights);
+                   rec.trace_ids,rec.trace_weights,ready,l+1);
         state=e.expert.next;
         x=e.moe;
         if (l==39) {
@@ -125,7 +164,7 @@ __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial par
                     reinterpret_cast<FP>(state.pre),reinterpret_cast<FP>(state.post),
                     reinterpret_cast<FP>(state.comb),reinterpret_cast<kv::Scratch>(1024));
             }
-            join_grid();
+            v9::edge<v9::Tail>();
         }
     }
 }
@@ -137,6 +176,10 @@ constexpr unsigned Columns=EXTRA_COUNT+30+35+7;
 inline bool indexed(unsigned l) { return l==2 || l==8 || l==14 || (l>=20 && !(l%4)); }
 } // namespace mega::v41::full
 
+// Report the settings baked into this binary, independently of shell variables.
+extern "C" unsigned mega_v9_policy() {
+    return MEGA_V9_SYNC*100+MEGA_V9_PEAKS*10+MEGA_V9_AHEAD;
+}
 extern "C" unsigned mega_record_bytes() { return sizeof(mega::v41::full::Record); }
 extern "C" int mega_pack40(uintptr_t* rows,unsigned cols,unsigned rank,unsigned pages,
                             unsigned stride,void* out,unsigned bytes) {
@@ -147,6 +190,12 @@ extern "C" int mega_pack40(uintptr_t* rows,unsigned cols,unsigned rank,unsigned 
     for (unsigned l=0;l<40;++l) {
         auto* t=rows+l*cols;
         for (unsigned j=0;j<cols;++j) if (!t[j] || t[j]%32) return -2;
+        if (t[kv::READ_IDS]!=rows[kv::READ_IDS]) return -6;
+        if (MEGA_V9_AHEAD && l==14) {
+            constexpr unsigned split[]={EMB,EMB_SF,EPROJ};
+            for (auto k:split)
+                if (t[k]==rows[cols+k]) return -7;
+        }
         auto* z=t+kv::backbone::EXTRA_COUNT;
         auto* v=z+30;
         auto* tail=v+35;
@@ -176,8 +225,10 @@ extern "C" int mega_pack40(uintptr_t* rows,unsigned cols,unsigned rank,unsigned 
         a.layers[0].qkv.num_slots=64*128;
         a.p.stride_q_b=indexed(l) ? 36864 : 32768;
         a.c2.projection.stride_outer=l<20 ? 1056 : (l==20 ? 544 : 32);
+        auto* future=rows+14*cols+Columns-7;
         Record rec{a,bind_expert(v,rank),{tail[0],tail[1],tail[2],tail[3]},tail[4],tail[5],
-                   cols==Columns ? 0 : tail[7],cols==Columns ? 0 : tail[8]};
+                   cols==Columns ? 0 : tail[7],cols==Columns ? 0 : tail[8],
+                   l==1 ? reinterpret_cast<kv::Table>(future[6]) : nullptr,l==1 ? future[5] : 0};
         __builtin_memcpy(static_cast<uint8_t*>(out)+l*sizeof(Record),&rec,sizeof(Record));
     }
     return 0;

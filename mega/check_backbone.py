@@ -207,13 +207,17 @@ def replay_host(library):
     assert torch.equal(model.rotations, torch.stack(new["rotation"]))
     for config, dst in model._tables.values():
         check = cached_rows(new["token"], model.ext["history"], new["mask"], config, d)
-        for k in ("codes", "tags", "scales"):
-            assert torch.equal(check[k], dst[k])
+        assert torch.equal(check["tags"], dst["tags"][:4096])
+        live = check["tags"] != -1
+        offsets = dst["tags"][4096:][live].long()
+        assert len(offsets) == dst["packed_mx"][2]
+        for k in ("codes", "scales"):
+            assert torch.equal(check[k][live], dst[k][offsets])
     for src, t in model.banks.items():
         assert torch.equal(t["length"], (kw["position"] + 2) // (2 if src in C2 else 1))
     must_reject(lambda: host_completion(9))
     must_reject(lambda: model.advance(**new))
-    for col, diff, rc in [(0, 1, -2), (54 + 27, 32, -3), (16, 32, -4), (18, 0, -5)]:
+    for col, diff, rc in [(0, 1, -2), (54 + 27, 32, -3), (16, 32, -4), (18, 0, -5), (22, 32, -6)]:
         bad = model.rows.clone()
         if diff:
             bad[39, col] += diff
@@ -278,7 +282,11 @@ def run(mode, folder):
     policy = os.getenv("MEGA_SPARSE", "paired")
     if policy not in ("paired", "serial"):
         raise ValueError("MEGA_SPARSE must be paired or serial")
+    window = os.getenv("MEGA_V9_WINDOW", "1")
+    if window not in ("0", "1"):
+        raise ValueError("MEGA_V9_WINDOW must be 0 or 1")
     model = Backbone40(
+        window=window == "1",
         pages=pages,
         device=d,
         rank=rank,
@@ -286,6 +294,14 @@ def run(mode, folder):
         capture=data is not None,
         paired=policy == "paired",
     )
+    compiled = model.lib.mega_v9_policy()
+    schedule = dict(
+        sync=compiled // 100, peaks=compiled // 10 % 10, ahead=compiled % 10, window=int(window)
+    )
+    for k, v in schedule.items():
+        key = "MEGA_V9_" + k.upper()
+        if key in os.environ and os.environ[key] != str(v):
+            raise ValueError(f"{key} does not match binary or admission policy")
     roots = []
     nroots = int(os.getenv("MEGA_ROOTS", "2"))
     if nroots not in (2, 40):
@@ -380,6 +396,8 @@ def run(mode, folder):
             rank=rank,
             synthetic=data is None,
             sparse_policy=policy,
+            schedule=schedule,
+            engram_rows={str(k): dict(hits=w.hits, fetched=w.fetched) for k, w in model.windows.items()},
             roots=nroots,
             pages=model.pages,
             cases=report,

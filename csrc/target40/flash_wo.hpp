@@ -67,15 +67,22 @@ __aicore__ inline void join_grid() {
 
 // Caller initializes the SoC once. Wo consumes the producer buffers directly.
 // x_sf_stride counts int16 pairs, despite Flash's shared uint32_t* ABI field.
-__aicore__ inline void flash_wo_b64(const Flash::Params& p, const Flash::AuxParams& aux, Wo wo) {
+__aicore__ inline void flash_stage_b64(const Flash::Params& p, const Flash::AuxParams& aux) {
+    static_assert(Flash::Q_TOKENS_PER_JOB_STEP==32);
     Flash::sparse_attn_fwd_kernel_devfunc(p, aux);
     drain_flash();
-    join_grid();
+}
+__aicore__ inline void wo_stage_b64(const Flash::Params& p, Wo wo) {
     wo.x = p.out_fp8;
     wo.x_sf = reinterpret_cast<__gm__ int16_t*>(p.out_sf);
     wo.x_sf_stride = p.stride_out_sf_head_dim;
     wo.shape_m = 64;
     deep_gemm::mega_wo::v41f_wv_o_proj_kernel_stage<64, true>(wo);
+}
+__aicore__ inline void flash_wo_b64(const Flash::Params& p, const Flash::AuxParams& aux, Wo wo) {
+    flash_stage_b64(p,aux);
+    join_grid();
+    wo_stage_b64(p,wo);
     join_grid();
 }
 }  // namespace mega::v41

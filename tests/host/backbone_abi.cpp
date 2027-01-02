@@ -6,13 +6,30 @@ void asc_sync_pipe(int) {}
 namespace mega::v41 {
 using Gate=deep_gemm::mega_gate::layout::KernelArgs<bfloat16_t>;
 using HC=deep_gemm::layout::mega_mhc::KernelArgs;
+unsigned scope[7];
+char sequence[400];
+unsigned edges;
+extern "C" const char* edge_sequence() { sequence[edges]=0; return sequence; }
+void record_edge(unsigned mode) {
+    ++scope[mode];
+    assert(edges<399 && mode<7);
+    sequence[edges++]="GVCTRKE"[mode];
+}
+void flash_stage_b64(Flash::Params in, Flash::AuxParams) { p[layer]=in; }
+void wo_stage_b64(Flash::Params,Wo wo) { w[layer++]=wo; }
 uintptr_t* rows;
 unsigned width,rank,projections,exps,gates,online_count,first_count,reuses,engram,full_c1,refreshes;
 uintptr_t* row(int l) { return rows+l*width; }
 uintptr_t* expert(int l) { return row(l)+kv::backbone::EXTRA_COUNT+30; }
+unsigned engram_target() {
+    unsigned target=(MEGA_V9_AHEAD ? !engram : engram) ? 14 : 1;
+    assert(unsigned(layer)==(MEGA_V9_AHEAD ? 1u : target));
+    return target;
+}
 void engram_mx_b64(kv::Table t,uintptr_t weight) {
     assert((layer==1 || layer==14) && t[kv::backbone::PROJ_SF]!=0);
-    assert(weight==expert(layer)[40]);
+    assert(weight==expert(engram_target())[40]);
+    assert(t[kv::backbone::EPROJ]==row(engram_target())[kv::backbone::EPROJ]);
     ++engram;
 }
 template<unsigned N,unsigned K>
@@ -21,7 +38,8 @@ void project_b64(const C2Args& a) {
     assert(a.weight.stride_outer==K && a.projection.stride_outer==N);
     if constexpr(N==25600) {
         assert((layer==1 || layer==14) && K==6144);
-        assert(a.x.addr==t[kv::backbone::EMB] && a.weight.addr==expert(layer)[40]);
+        assert(a.x.addr==row(engram_target())[kv::backbone::EMB] && a.weight.addr==expert(engram_target())[40]);
+        assert(a.projection.addr==row(engram_target())[kv::backbone::EPROJ]);
         ++engram;
     } else {
         assert(a.x.addr==expert(layer)[33] && K==5120);
@@ -35,7 +53,13 @@ template<bool First> void sparse_b64(const ScoreArgs& s,kv::Table t) {
     if (First) {assert(layer==24); ++first_count;}
     else {assert(layer==28 || layer==32 || layer==36); ++reuses;}
 }
-void index_score_online(const ScoreArgs& s) {
+void index_score_online(const ScoreArgs& s,uint16_t* peaks=nullptr) {
+    if (layer==20) {
+        assert(MEGA_V9_PEAKS && uintptr_t(peaks)==row(20)[kv::LOGITS]);
+        assert(s.logits.addr!=uintptr_t(peaks));
+        return;
+    }
+    assert(!peaks);
     assert(layer==2 || layer==8 || layer==14);
     assert(s.cache.addr==row(layer)[kv::INDEX_K]);
     ++online_count;
@@ -58,7 +82,9 @@ void hc_expert_b64(const PodHC& h) {
     assert(h.gm_residual.addr==v[29] && h.gm_shifted_prev_mix.addr==v[30]);
     assert(h.norm_args.new_residual.addr==v[19] && h.gm_fn.addr==v[15]);
 }
-template<bool Bias> void gate_b64(const Gate& g) {
+template<bool Bias> void gate_b64(const Gate& g,uint32_t* ready=nullptr,unsigned epoch=0) {
+    if (MEGA_V9_SYNC>=2) assert(epoch==gates+1 && uintptr_t(ready)==row(0)[kv::READ_IDS]);
+    else assert(!ready);
     auto v=expert(gates);
     assert(Bias && g.gm_a.addr==v[23] && g.gm_b.addr==v[12] && g.gate.ep_rank==rank);
     ++gates;

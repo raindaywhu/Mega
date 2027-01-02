@@ -78,7 +78,7 @@ extern "C" void host_online(Table t,unsigned pages,unsigned stride,uint64_t* par
             for (unsigned off=start;off<end;off+=512) {
                 unsigned sub=((tile++ + 2)/3)&1;
                 online::feed(scratch[sub],ptr<uint16_t>(t,LOGITS)+q*stride+off,off,
-                    end-off<512 ? end-off : 512,fresh[sub]);
+                    end-off<512 ? end-off : 512,fresh[sub],nullptr);
                 fresh[sub]=false;
             }
             for (unsigned s=0;s<2;++s)

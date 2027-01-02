@@ -40,6 +40,7 @@ void check_gate() {
         unsigned m,n,k;
         sched.get_task(task,m,n,k);
         assert(k==0 && m<4 && n<384/N);
+        assert(m==task%4); // v9 visibility model
         for(unsigned i=16*m;i<16*m+16;i++)
             for(unsigned j=N*n;j<N*n+N;j++) ++covered[i][j];
     }

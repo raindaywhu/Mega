@@ -21,7 +21,7 @@ __aicore__ inline void hc_b64(const HC& args) {
 // one wave. Keep the 12-task baseline for on-board ablations.
 // Re-specialize for physical mapping, extra bias modes, or a different K split.
 template<bool HasBias>
-__aicore__ inline void gate_b64(const Gate& args) {
+__aicore__ inline void gate_b64(const Gate& args,__gm__ uint32_t* ready=nullptr,unsigned epoch=0) {
     constexpr auto cache = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
 #ifdef MEGA_GATE_N128
     constexpr unsigned tile_n = 128;
@@ -32,7 +32,7 @@ __aicore__ inline void gate_b64(const Gate& args) {
     deep_gemm::mega_gate::mega_gate_impl_stage<
         384, 5120, 16, tile_n, 256, 16, tile_n, 64, 2, 2, 32,
         cache, cache, 6, 0, 0, HasBias, false, false, false, false,
-        false, false, 1, 1, false>(args);
+        false, false, 1, 1, false>(args,ready,epoch);
     retire_gate_b64();
 }
 } // namespace mega::v41

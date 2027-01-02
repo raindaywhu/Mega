@@ -232,8 +232,13 @@ using float8_e4m3_t=uint8_t;
     )
     shim = (ROOT / "tests/host/kv_abi.cpp").read_text()
     if backbone:
+        code += '#define MEGA_BACKBONE 1\n#include "target40/v9_config.hpp"\n'
         shim = (
             shim.replace("calls[20]", "calls[1024]")
+            .replace(
+                "void join_grid() { ++joins; }",
+                "void record_edge(unsigned); void join_grid(){++joins;record_edge(0);}",
+            )
             .replace("[2]", "[40]")
             .replace(
                 "s.table_stride==10 && s.page_bytes==4416 && s.logits.stride_outer==768",
@@ -445,7 +450,8 @@ extern "C" int walk(uint32_t *n,uint32_t *meta,int *owners){
         assert count.max() - count.min() <= 1
 
 
-def test_backbone_host_abi(package, tmp_path):
+@pytest.mark.parametrize("policy", [(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0), (3, 0, 1), (3, 1, 1)])
+def test_backbone_host_abi(package, tmp_path, policy):
     folder = ROOT / "csrc/target40"
     (tmp_path / "backbone.cpp").write_text(pair_source(package, tmp_path, True))
     subprocess.run(
@@ -459,6 +465,9 @@ def test_backbone_host_abi(package, tmp_path):
             "-Ireuse/flash/csrc",
             f"-I{ROOT}/csrc",
             f"-I{folder}",
+            f"-DMEGA_V9_SYNC={policy[0]}",
+            f"-DMEGA_V9_AHEAD={policy[1]}",
+            f"-DMEGA_V9_PEAKS={policy[2]}",
             "backbone.cpp",
             str(ROOT / "tests/host/kv_pair.cpp"),
             "-o",
@@ -467,13 +476,30 @@ def test_backbone_host_abi(package, tmp_path):
         cwd=tmp_path,
         check=True,
     )
+    from rsi import mpmd
+
+    spec = json.loads((ROOT / "mega/target40/mpmd.json").read_text())["entries"]["mega_backbone40"]
+    stages = mpmd.backbone_grid(spec, ahead=bool(policy[1]))
+    scopes = mpmd.v9_scopes(stages, policy[0], bool(policy[1]))
+    codes = dict(grid="G", vector="V", cube="C", team="T", retired="R", ticket="K", tail="E", pipe="")
+    expected = "".join(
+        codes[scope] + ("G" if name.endswith(".gate") else "") for name, scope in scopes.items()
+    )
+    # Last replay uses route capture. Compare the complete ordered edge
+    # sequence, including the 40 diagnostic joins, not only its histogram.
     subprocess.run(
         [
             sys.executable,
             "-c",
-            "from mega.check_backbone import replay_host; replay_host(r'"
-            + str(tmp_path / "backbone.so")
-            + "')",
+            f"""import ctypes
+from mega.check_backbone import replay_host
+path = {str(tmp_path / "backbone.so")!r}
+lib = ctypes.CDLL(path)
+assert lib.mega_v9_policy() == {policy[0] * 100 + policy[2] * 10 + policy[1]}
+replay_host(path)
+lib.edge_sequence.restype = ctypes.c_char_p
+assert lib.edge_sequence().decode() == {expected!r}
+""",
         ],
         cwd=ROOT,
         check=True,
@@ -580,3 +606,37 @@ def test_backbone_retire_protocol(package, tmp_path):
         for symbol, count in (("L1X", 4), ("L1NewResidual", 1), ("UBNewResidual", 2)):
             assert f"kNum{symbol}Stages = {count};" in mhc
         assert mhc.count("set_intra_blocks<") == 5
+
+
+def test_v9_sync_protocol(package, tmp_path):
+    device.stage(package, tmp_path / "reuse", False)
+    root = tmp_path / "reuse/include"
+    source = (root / "deep_gemm/mega_gate.hpp").read_text()
+    a = source.index("if (k_idx%1024==0)")
+    b = source.index("copy_gm_to_l1(l1a", a)
+    assert source.index("copy_gm_to_l1(l1b") < a < b
+    (tmp_path / "gate_wait.inc").write_text(source[a:b])
+    pod = (root / "deep_gemm_pod/mega_moe.hpp").read_text()
+    assert (
+        "asc_sync_data_barrier(DSB_DDR);\n#endif\n    asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);"
+        in pod
+    )
+    assert pod.index("asc_sync_block_wait(PIPE_S, kCleanupReadyID)") < pod.index(
+        "asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID)"
+    )
+    subprocess.run(
+        [
+            "g++",
+            "-std=c++20",
+            "-pthread",
+            "-O2",
+            "-I.",
+            f"-I{ROOT}/csrc",
+            str(ROOT / "tests/host/v9_sync.cpp"),
+            "-o",
+            "sync",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["./sync"], cwd=tmp_path, check=True, timeout=45)

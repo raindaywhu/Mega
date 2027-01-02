@@ -161,8 +161,7 @@ def admission(token, history, mask, table):
     return torch.tensor(tags, dtype=I32), torch.tensor(slots, dtype=torch.long), unique
 
 
-def cached_rows(token, history, mask, table, device):
-    tags, slots, ids = admission(token, history, mask, table)
+def _raw_rows(table, ids):
     # Loader receives sorted unique local table row IDs. Check the returned IDs,
     # including their order. Missing rows must not silently become zero vectors.
     got, codes, scales = table["fetch"](ids.clone())
@@ -180,12 +179,77 @@ def cached_rows(token, history, mask, table, device):
         check(scales, (F, len(ids), 8), "scales")
         if not torch.isfinite(scales).all() or (scales <= 0).any():
             raise ValueError("invalid Engram scales")
+    return codes, scales
+
+
+class EngramWindow:
+    """Two bounded CPU row banks per immutable layer table, reset at prepare.
+
+    Hash probes still check full IDs on device. Their second int32 plane
+    translates the 4096 open-address slots to a dense payload prefix.
+    """
+
+    capacity = B * 24
+
+    def __init__(self, table):
+        self.table = table
+        self.packed = "projection_sf" in table
+        self.codes = torch.empty(2, self.capacity, 256, dtype=torch.int8)
+        self.scales = torch.empty(2, self.capacity, 4 if self.packed else 8, dtype=S if self.packed else F)
+        self.ids = torch.empty(0, dtype=torch.long)
+        self.active = 0
+        self.hits = self.fetched = 0
+
+    def load(self, token, history, mask, device, dst=None):
+        tags, slots, ids = admission(token, history, mask, self.table)
+        prev, cur = self.active, self.active ^ 1
+        n = len(ids)
+        at = torch.searchsorted(self.ids, ids)
+        hit = torch.zeros(n, dtype=torch.bool)
+        if len(self.ids):
+            hit = (at < len(self.ids)) & (self.ids[at.clamp_max(len(self.ids) - 1)] == ids)
+        if hit.any():
+            self.codes[cur, hit.nonzero().flatten()] = self.codes[prev, at[hit]]
+            self.scales[cur, hit.nonzero().flatten()] = self.scales[prev, at[hit]]
+        if (~hit).any():
+            codes, scales = _raw_rows(self.table, ids[~hit])
+            pos = (~hit).nonzero().flatten()
+            self.codes[cur].index_copy_(0, pos, codes)
+            self.scales[cur].index_copy_(0, pos, scales)
+        mapping = torch.full_like(tags, -1)
+        mapping[slots] = torch.arange(n, dtype=I32)
+        metadata = torch.tensor([int(self.packed), 1, n, 0, 0, 0, 0, 0], dtype=I32)
+        if dst is None:
+            dst = {k: self.table[k].to(device) for k in ("factors", "moduli", "origins")}
+            dst.update(
+                tags=torch.empty(8192, dtype=I32, device=device),
+                codes=torch.empty_like(self.codes[0], device=device),
+                scales=torch.empty_like(self.scales[0], device=device),
+                packed_mx=torch.empty_like(metadata, device=device),
+            )
+        # Synchronous source lifetime. Do not copy padding or make the previous
+        # prefix reachable after a shorter or fully masked step.
+        if n:
+            dst["codes"][:n].copy_(self.codes[cur, :n])
+            dst["scales"][:n].copy_(self.scales[cur, :n])
+        dst["tags"].copy_(torch.cat((tags, mapping)))
+        dst["packed_mx"].copy_(metadata)
+        self.active, self.ids = cur, ids
+        self.hits = int(hit.sum())
+        self.fetched = n - self.hits
+        return dst
+
+
+def cached_rows(token, history, mask, table, device):
+    tags, slots, ids = admission(token, history, mask, table)
+    codes, scales = _raw_rows(table, ids)
+    packed = "projection_sf" in table
     data = {k: table[k] for k in ("factors", "moduli", "origins")}
     data.update(
         tags=tags,
         codes=torch.zeros(4096, 256, dtype=torch.int8).index_copy_(0, slots, codes),
         scales=torch.zeros(4096, scales.size(1), dtype=scales.dtype).index_copy_(0, slots, scales),
-        packed_mx=torch.full((8,), int(packed), dtype=I32),
+        packed_mx=torch.tensor([int(packed), 0, 4096, 0, 0, 0, 0, 0], dtype=I32),
     )
     return {k: x.to(device) for k, x in data.items()}
 
@@ -209,11 +273,14 @@ class Backbone40:
     admission change each step. No cache ownership transfer across streams.
     """
 
-    def __init__(self, *, pages, device, rank, library="build/backbone40.so", capture=False, paired=True):
+    def __init__(
+        self, *, pages, device, rank, library="build/backbone40.so", capture=False, paired=True, window=True
+    ):
         if not 0 <= rank < 8:
             raise ValueError("bad EP8 rank")
         self.rank = rank
         self.paired = paired
+        self.window = window
         self.base = base = AttentionV7(
             device=device, pages=pages, library=library, padding=(0, 0, 0), reserve_scores=True
         )
@@ -233,6 +300,9 @@ class Backbone40:
         if self.stride != base.stride:
             self.t["logits"] = torch.empty(B, self.stride, dtype=BF, device=d)
         self.ext = alloc(EXT, d)
+        # L14 projection can run at L1. Keep the two lookup destinations
+        # and both projection lifetimes disjoint, including MX scales.
+        self.early = alloc({k: EXT[k] for k in ("emb", "emb_sf", "eproj")}, d)
         self.ext["mapping"].copy_(torch.arange(2048, dtype=S).expand(B, -1).contiguous())
         self.banks = {}
         for src in BANKS:
@@ -378,11 +448,14 @@ class Backbone40:
         self._inputs(embedding, token, history, mask, position, pages, rope, rotation)
         self.ext["final_weight"] = check(final_weight, (BF, 5120), "final norm", d)
         self._tables = {}
+        self.windows = {}
         self.refs = []
         for layer, w in enumerate(layers):
             t = {**self.t, **self.banks[bank(layer)], "swa": self.swa[layer], **self.ext}
             if layer < 2:
                 t.update(self.warm)
+            if layer == 14:
+                t.update(self.early)
             z = self.base.z.copy()
             moe, ffn = self.moe, self.ffn
             if self.taps:
@@ -412,13 +485,17 @@ class Backbone40:
             ew = self.init[4]
             if layer in ENGRAM:
                 table = w["engram"]
-                cache = cached_rows(token, history, mask, table, d)
-                t.update(cache)
                 # Retain immutable admission parameters and stable destinations.
                 frozen = {k: table[k].clone() for k in ("factors", "moduli", "origins")}
                 frozen["fetch"] = table["fetch"]
                 if "projection_sf" in table:
                     frozen["projection_sf"] = True
+                if self.window:
+                    self.windows[layer] = EngramWindow(frozen)
+                    cache = self.windows[layer].load(token, history, mask, d)
+                else:
+                    cache = cached_rows(token, history, mask, frozen, d)
+                t.update(cache)
                 self._tables[layer] = (frozen, cache)
                 t["qk"] = check(table["qk"], EXT["qk"], "qk", d)
                 dtype = BF
@@ -511,7 +588,10 @@ class Backbone40:
         self._can_advance = False
         history = self._next_history
         self._inputs(embedding, token, history, mask, self._position + 1, None, rope, rotation)
-        for table, dst in self._tables.values():
+        for layer, (table, dst) in self._tables.items():
+            if self.window:
+                self.windows[layer].load(token, history, mask, self.device, dst)
+                continue
             rows = cached_rows(token, history, mask, table, CPU)
             for k in ("tags", "codes", "scales"):
                 dst[k].copy_(rows[k])

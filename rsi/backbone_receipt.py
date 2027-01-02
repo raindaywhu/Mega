@@ -15,8 +15,17 @@ def validate(mode, records, binary):
     first = records[0]
     if first["sparse_policy"] not in ("serial", "paired"):
         raise ValueError("invalid sparse policy")
+    schedule = first.get("schedule")
+    if schedule is not None and (
+        not isinstance(schedule, dict)
+        or set(schedule) != {"sync", "peaks", "ahead", "window"}
+        or any(type(v) is not int or v not in range(4 if k == "sync" else 2) for k, v in schedule.items())
+    ):
+        raise ValueError("invalid v9 schedule")
     routes_checked = cache_rows_checked = False
     for rank, r in enumerate(records):
+        if r.get("schedule") != schedule:
+            raise ValueError("mixed v9 schedule")
         if r["rank"] != rank or r["synthetic"] is not smoke or r["binary"] != binary:
             raise ValueError("rank, mode or binary mismatch")
         if any(first[k] != r[k] for k in ("pages", "roots", "provenance", "sparse_policy")) or r[
@@ -74,6 +83,7 @@ def validate(mode, records, binary):
         pages=first["pages"],
         roots=first["roots"],
         sparse_policy=first["sparse_policy"],
+        schedule=schedule,
         provenance=first["provenance"],
         routes_checked=routes_checked,
         cache_rows_checked=cache_rows_checked,

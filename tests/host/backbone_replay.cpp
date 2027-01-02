@@ -1,11 +1,23 @@
 extern "C" void replay40(uintptr_t* data,unsigned cols,unsigned r,uint32_t* packed,unsigned bytes,uint64_t* partial) {
     using namespace mega::v41;
+    edges=0;
+    for (auto& i:scope) i=0;
     rows=data; width=cols; rank=r;
     layer=total=joins=exps=gates=projections=online_count=first_count=reuses=engram=full_c1=refreshes=0;
     assert(mega_backbone40(packed,bytes,partial,kv::online::Bytes,nullptr)==0);
     assert(layer==40 && exps==40 && gates==40 && projections==40 && online_count==3);
     assert(first_count==1 && reuses==3 && engram==2 && full_c1==1 && refreshes==4);
-    assert(joins==(cols==128 ? 359 : 319));
+    int captures=cols==128 ? 40 : 0;
+    if (MEGA_V9_SYNC==0) assert(joins==319-MEGA_V9_AHEAD+captures);
+    else {
+        assert(joins==80+(MEGA_V9_SYNC<3 ? 40 : 0)+captures);
+        assert(scope[v9::Vector]==102-2*MEGA_V9_AHEAD+(MEGA_V9_SYNC==1 ? 40 : 0));
+        assert(scope[v9::Cube]==40 && scope[v9::Team]==16+MEGA_V9_AHEAD);
+        assert(scope[v9::Ticket]==(MEGA_V9_SYNC>=2 ? 40 : 0));
+        assert(scope[v9::LocalRelease]==(MEGA_V9_SYNC==3 ? 40 : 0) && scope[v9::Tail]==1);
+    }
+    for (unsigned g=0;g<32;++g)
+        for (unsigned i=0;i<2;++i) assert(v9::flash_row(g,i)==g+32*i);
     int refresh=0;
     for(int l=0;l<40;l++) {
         if (full::indexed(l)) refresh=l;
