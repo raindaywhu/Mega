@@ -79,7 +79,7 @@ CPU 需要 PyTorch、pytest 和支持 C++20 的 g++。不安装上游算子包�
 
 ## 5. 当前实测进展（2026-01-02，分支 `rsi-v5-iteration`）
 
-`origin/main` 为 `a36ff5f`；本分支已包含 `bd94e62` 与 `a36ff5f`，`git fetch origin main && git merge origin/main` 为 `Already up to date`。本轮工作提交在 `674bcac`，并已推送 `origin/rsi-v5-iteration`。
+`origin/main` 为 `a36ff5f`；本分支已包含 `bd94e62` 与 `a36ff5f`，`git fetch origin main && git merge origin/main` 为 `Already up to date`。本轮工作提交为 `674bcac`、`0a3f6a8`、`997f22a`，并已推送 `origin/rsi-v5-iteration`。
 
 | 项目 | 命令/环境 | 实测结果 |
 | --- | --- | --- |
@@ -88,6 +88,8 @@ CPU 需要 PyTorch、pytest 和支持 C++20 的 g++。不安装上游算子包�
 | EP8 八卡差分 | node16，`TASK_QUEUE_ENABLE=0 torchrun --nproc-per-node=8 --master_port=29761 -m mega.check_pod` | 8 卡全部 rc=0；均匀路由、热点偏斜、零输入 rank、跨轮恢复通过 |
 | 跨层 KV | `python3 -u -m rsi.l2_l3 0 804 l2_l3_kv` | rc=0；`cases: 4`, `layers: [2,3]`, `max_relative_l2: 0.0`, `negative_control: true` |
 | 跨层 Attention | `python3 -u -m rsi.l2_l3 0 804 l2_l3_attn` | rc=0；`cases: 4`, `layers: [2,3]`, `max_relative_l2: 0.0216`, `negative_control: true` |
+| 回归（新种子） | `python3 -u -m rsi.l2_l3 0 9307 l2_l3_attn` | rc=0；`cases: 4`, `max_relative_l2: 0.0231`, `negative_control: true` |
+| 主机与设备回归 | `python3 -m pytest -q rsi/test/test_l23_device.py rsi/test/test_device.py rsi/test/test_pod.py` | 26 passed；KV coherence 标记改为设备侧 `KV_VOL`，`index_score` 主机头切片恢复 |
 
 本轮修复的两个设备问题：
 
@@ -95,5 +97,7 @@ CPU 需要 PyTorch、pytest 和支持 C++20 的 g++。不安装上游算子包�
 2. **FlashMLA 后 SIMT 读表陈旧**：`kv::consume` 在 `flash_wo_b64` 之后读到 host 发布表的旧零缓存行，`LENGTH=0` 导致非法 GM 地址 `R6 + S8*4`（341）。仅用 `volatile` 指针但经 `__builtin_bit_cast` 会被编译器丢弃，最终将 `kv_core.hpp` 的 `kv::ptr` 及表/窗口访问改为真正的非缓存 `LDG.NC`/`STG.NC`，Attention 跨层通过且 KV 回归保持 `0.0`。
 
 当前边界不变：L3 的实际 mHC、Gate、MoE 与残差尚未接入两条诊断入口，L3 输入仍是测试注入；40 层单启动、真实权重全模型精度和吞吐尚未验证。下一步沿同一设备入口接 `hc_b64`、`hc_expert_b64`、`gate_b64` 与 `ep8_w4a4`，闭合 `hc2 → in3` 并推进 L0–39。
+
+后续修复提交 `997f22a` 将 KV 的 `volatile` 限定在设备侧（`KV_VOL`），避免主机 ABI 回归；`index_score.hpp` 的头切片与当前 `219392` 字节动态 UB 启动参数恢复主机检查。重建后 `target40.so` 与 `l2_l3_kv`、两版 `l2_l3_attn` 均再次通过。
 
 exit: 0
