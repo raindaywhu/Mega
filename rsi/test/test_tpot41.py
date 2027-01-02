@@ -1,6 +1,7 @@
 """Compile the actual source adapter with host spies. No device or model execution."""
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -56,3 +57,17 @@ def test_binary_identity():
     for lib, selection in ((Old, "1"), (Stale, "1"), (Stale, "0"), (Old, "2")):
         with pytest.raises(ValueError, match="TPOT41"):
             tpot41.loaded_revision(lib, selection)
+
+
+def test_explicit_mixed_entry_address_spaces(checkout, tmp_path):
+    # The CPU ABI replay erases __gm__. Check the actual generated signature
+    # before doing so. The field compiler rejected a pointer alias here.
+    tpot41.generate(checkout, tmp_path)
+    adapter = (test_device.ROOT / "csrc/target40/tpot41_b64.hpp").read_text()
+    kernel = (tmp_path / "kernel.inc").read_text()
+    source = adapter.replace("#include <tp41/kernel.inc>", kernel)
+    assert source.count("void decode40(") == 1
+    assert re.search(
+        r"void decode40\(\s*__gm__ const uint32_t\* records,\s*__gm__ uint64_t\* partial\s*\)",
+        source,
+    )

@@ -12,7 +12,20 @@ struct alignas(64) Frame {
     LayerMeta meta;
     Record rec;
 };
-static_assert(__builtin_offsetof(Frame,rec)==64 && sizeof(Frame)%64==0);
+// The mixed entry and host packer must agree on every TPOT41 field we read.
+static_assert(alignof(LayerMeta)==64 && sizeof(LayerMeta)==64);
+static_assert(__builtin_offsetof(LayerMeta,desc_ptr)==0 &&
+              __builtin_offsetof(LayerMeta,is_indexed)==8 &&
+              __builtin_offsetof(LayerMeta,merge_mode)==12 &&
+              __builtin_offsetof(LayerMeta,source)==16 &&
+              __builtin_offsetof(LayerMeta,engram_idx)==44);
+static_assert(__builtin_offsetof(Frame,meta)==0 && __builtin_offsetof(Frame,rec)==64 &&
+              alignof(Frame)==64 && sizeof(Frame)==64+((sizeof(Record)+63)/64)*64);
+static_assert(__builtin_offsetof(ExpertLayer,sym)==0 &&
+              __builtin_offsetof(pod::layout::SymBuffer,base)==0 &&
+              __builtin_offsetof(pod::layout::SymBuffer,rank_idx)==8 &&
+              __builtin_offsetof(pod::layout::SymBuffer,offsets)==16 &&
+              sizeof(pod::layout::SymBuffer)==24);
 inline LayerMeta target_meta(unsigned l) {
     LayerMeta m{};
     // Relative byte displacement from the start of the packed device table.
@@ -75,8 +88,10 @@ __aicore__ inline void target_body(__gm__ const Frame* frames, Partial partial,
 
 // Keep the upstream launch attributes and final pipe drain. The two arguments
 // are Mega's existing packed descriptors and online attention workspace.
+// Spell out the address space at the global boundary for Bisheng's host
+// pass. The internal target_body can still take the typed Partial alias.
 #include <tp41/kernel.inc>
-        __gm__ const uint32_t* records,Partial partial) {
+        __gm__ const uint32_t* records,__gm__ uint64_t* partial) {
     AscendC::InitSocState();
     auto* frames=reinterpret_cast<__gm__ const Frame*>(records);
 #include <tp41/outputs.inc>
