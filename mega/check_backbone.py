@@ -294,7 +294,7 @@ def run(mode, folder):
         capture=data is not None,
         paired=policy == "paired",
     )
-    from rsi.tpot41 import loaded_revision
+    from rsi.tpot41 import check_policy, loaded_revision
 
     target_revision = loaded_revision(model.lib, os.getenv("MEGA_TPOT41_B64", "0"))
     policy12 = model.lib.mega_v12_policy()
@@ -323,6 +323,8 @@ def run(mode, folder):
     schedule = dict(
         sync=compiled // 100, peaks=compiled // 10 % 10, ahead=compiled % 10, window=int(window)
     )
+    if target_revision:
+        check_policy(schedule, tiles, inner, pipeline)
     for k, v in schedule.items():
         key = "MEGA_V9_" + k.upper()
         if key in os.environ and os.environ[key] != str(v):

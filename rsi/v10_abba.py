@@ -63,6 +63,7 @@ def compare(folder, profile, control=None):
             raise ValueError("invalid output digest")
         key = (
             commit,
+            summary.get("tpot41_target"),
             len(xs),
             hashes,
             *(summary[k] for k in ("pages", "roots", "sparse_policy", "provenance")),

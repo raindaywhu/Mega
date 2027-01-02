@@ -64,7 +64,7 @@ __aicore__ inline void edge() {
             asc_sync_pipe(PIPE_ALL);
             if ASC_IS_AIV {
                 if constexpr (mode==Vector) {
-                    asc_sync_inter_arrive(PIPE_S,3);
+                    asc_sync_inter_arrive(PIPE_MTE3,3);
                     asc_sync_inter_wait(PIPE_S,3);
                 }
                 AscendC::CrossCoreSetFlag<4,PIPE_S>(12);

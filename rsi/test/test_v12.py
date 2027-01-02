@@ -93,6 +93,22 @@ def test_receipts(tmp_path):
         validate("ep8", records, "b" * 64)
 
 
+def test_abba_rejects_mixed_entry_points(tmp_path):
+    from rsi.tpot41 import REVISION
+
+    runs = [tmp_path / str(i) for i in range(4)]
+    for run, name in zip(runs, ("both", "pipe", "pipe", "both"), strict=True):
+        records = bundle(run, name)
+        if name == "pipe":
+            for i, record in enumerate(records):
+                record["tpot41_target"] = REVISION
+                (run / f"rank{i}.json").write_text(json.dumps(record))
+            (run / "summary.json").write_text(json.dumps(validate("ep8", records, "b" * 64)))
+    (tmp_path / "runs").write_text("\n".join(map(str, runs)))
+    with pytest.raises(ValueError, match="drift"):
+        compare(tmp_path, "v12-pipe", "v12-both")
+
+
 def test_cli(tmp_path):
     p = tmp_path / "scripts"
     p.mkdir()

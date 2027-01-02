@@ -9,6 +9,10 @@ if [[ $# -lt 1 || $# -gt 2 || ! $mode =~ ^(build|ep8|golden)$ ]]; then
     echo 'Usage: bash scripts/v9.sh build|ep8|golden [grid|directed|gate|pod|peaks|ahead|full|matrix]' >&2
     exit 2
 fi
+if [[ ${MEGA_TPOT41_B64:-0} == 1 && $profile != grid ]]; then
+    echo 'TPOT41 requires the single grid profile in v9' >&2
+    exit 2
+fi
 case "$profile" in
     grid)     policy=0000 ;;
     directed) policy=1000 ;;

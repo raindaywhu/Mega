@@ -1,8 +1,71 @@
+import json
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from rsi import check_inter_sync as check
+from rsi import mpmd
+
+
+def prepare_model(root, tmp_path):
+    src = (root / "csrc/target40/flash_wo.hpp").read_text()
+    start = src.index("__aicore__ inline void join_grid()")
+    end = src.index("\n}", start) + 2
+    (tmp_path / "join_grid.inc").write_text(src[start:end])
+    entry = (root / "csrc/target40/backbone_entry.hpp").read_text()
+    start = entry.index("__aicore__ inline void reset_step(")
+    (tmp_path / "reset.inc").write_text(entry[start : entry.index("\n}", start) + 2])
+    target = (root / "csrc/target40/tpot41_b64.hpp").read_text()
+    assert target.index("if (li==0) reset_step(ready);") < target.index("pre_attention(rec,li")
+    spec = json.loads((root / "mega/target40/mpmd.json").read_text())["entries"]["mega_backbone40"]
+    stages = mpmd.backbone_grid(spec)
+    outer = mpmd.V11_PROFILES[mpmd.V12_PROFILES["pipe"][0]][0]
+    scopes = mpmd.v10_scopes(stages, outer)
+    edges = {
+        "vector": "Vector",
+        "heads": "Heads",
+        "team": "Team",
+        "scales": "Scales",
+        "cols": "OutputCols",
+        "ticket": "Ticket",
+        "retired": "LocalRelease",
+        "tail": "Tail",
+    }
+    plan = []
+    for stage in stages:
+        name = stage["id"]
+        scope = scopes[name]
+        plan.append("pipe_only" if scope == "pipe" else f"handoff<v9::{edges[scope]}>")
+        # run_expert() copies routes and calls join_grid only in capture mode.
+        if name.endswith(".gate"):
+            assert scope == "vector"
+            plan.append("capture")
+    assert len(stages) == 319 and plan.count("capture") == 40
+    assert plan.count("handoff<v9::Vector>") == 108
+    (tmp_path / "plan.inc").write_text(",\n".join(plan))
+
+
+def test_flag3_publication_and_reentry(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    prepare_model(root, tmp_path)
+    subprocess.run(
+        [
+            "g++",
+            "-std=c++20",
+            "-pthread",
+            "-O2",
+            "-I.",
+            f"-I{root}/csrc",
+            str(root / "tests/host/inter_sync.cpp"),
+            "-o",
+            "inter_sync",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["./inter_sync"], cwd=tmp_path, check=True, timeout=60)
 
 
 def test_distinguish_arrive_from_wait():

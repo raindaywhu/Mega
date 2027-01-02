@@ -131,6 +131,21 @@ __aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial
 
 inline bool indexed(unsigned l) { return l==2 || l==8 || l==14 || (l>=20 && !(l%4)); }
 
+// Reset every active generation before the first HC publication, including
+// repeated launches with unchanged descriptor addresses. Both entries share it.
+__aicore__ inline void reset_step(v10::Slots ready) {
+    v9::publish(ready,0);
+    if constexpr (MEGA_V10_W || MEGA_V10_HC) v10::reset(ready);
+    if constexpr (MEGA_V11_HC==2 || MEGA_V11_QKV==2) v11::reset(ready);
+    if constexpr (MEGA_V12_WO==2 || MEGA_V12_QA) v12::reset(ready);
+}
+
+__aicore__ inline void normal_qkv(const AttentionPair& a,unsigned l,v10::Slots slots) {
+    qkv_b64(a.layers[0].qkv,slots,l+1);
+    // The first Flash load acquires Q head waves. SWA stays with the team.
+    v9::edge<MEGA_V10_Q ? v9::Heads : v9::Grid>();
+}
+
 __aicore__ inline void finish_attention(const AttentionPair& a,unsigned l) {
     const auto& z=a.layers[0];
     auto* slots=reinterpret_cast<v10::Slots>(a.table[kv::READ_IDS]);
@@ -155,10 +170,7 @@ __aicore__ inline void layer_attention(const AttentionPair& a,unsigned l,Partial
         qkv_index_b64(z.qkv,slots,l+1);
         refresh(a,l,partial,l<20 ? 2 : l==20 ? 1 : 0);
     } else {
-        qkv_b64(z.qkv,slots,l+1);
-        // SWA for rows 2g and 2g+1 is private to team g. Q head waves
-        // are acquired inside the first Flash load, never by the gather.
-        v9::edge<MEGA_V10_Q ? v9::Heads : v9::Grid>();
+        normal_qkv(a,l,slots);
     }
     finish_attention(a,l);
 }
@@ -176,10 +188,7 @@ __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial par
         auto* ready=reinterpret_cast<__gm__ uint32_t*>(rec.attn.table[kv::READ_IDS]);
         if (l==0) {
             state=rec.init; x=rec.zero;
-            v9::publish(ready,0);
-            if constexpr (MEGA_V10_W || MEGA_V10_HC) v10::reset(ready);
-            if constexpr (MEGA_V11_HC==2 || MEGA_V11_QKV==2) v11::reset(ready);
-            if constexpr (MEGA_V12_WO==2 || MEGA_V12_QA) v12::reset(ready);
+            reset_step(ready);
         }
         pre_attention(rec,l,state,x,l==1 ? 0u : l==14 ? 1u : ~0u);
         layer_attention(rec.attn,l,partial);

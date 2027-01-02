@@ -30,6 +30,12 @@ void engram_mx_b64(kv::Table t,uintptr_t weight) {
     assert((layer==1 || layer==14) && t[kv::backbone::PROJ_SF]!=0);
     assert(weight==expert(engram_target())[40]);
     assert(t[kv::backbone::EPROJ]==row(engram_target())[kv::backbone::EPROJ]);
+#ifdef MEGA_TPOT41_B64
+    if (numeric) {
+        uintptr_t args[]={t[kv::backbone::EMB],t[kv::backbone::EPROJ],weight,t[kv::backbone::EMB_SF]};
+        numeric(2,engram_target(),args);
+    }
+#endif
     ++engram;
 }
 template<unsigned N,unsigned K>
@@ -40,6 +46,12 @@ void project_b64(const C2Args& a) {
         assert((layer==1 || layer==14) && K==6144);
         assert(a.x.addr==row(engram_target())[kv::backbone::EMB] && a.weight.addr==expert(engram_target())[40]);
         assert(a.projection.addr==row(engram_target())[kv::backbone::EPROJ]);
+#ifdef MEGA_TPOT41_B64
+        if (numeric) {
+            uintptr_t args[]={a.x.addr,a.projection.addr,a.weight.addr,0};
+            numeric(2,engram_target(),args);
+        }
+#endif
         ++engram;
     } else {
         assert(a.x.addr==expert(layer)[33] && K==5120);
@@ -78,6 +90,9 @@ template<bool Row> void hc_b64(const HC& h,uint32_t* slots=nullptr,unsigned epoc
     assert(h.mix_args.new_prev_mix.addr==v[30] && h.mix_args.new_post_mix.addr==v[31]);
     assert(h.mix_args.new_comb_res_mix.addr==v[32]);
     assert(h.norm_args.y_bf16.addr==v[33] && h.norm_args.y_fp8.addr==row(layer)[kv::backbone::EXTRA_COUNT]);
+#ifdef MEGA_TPOT41_B64
+    numeric_hc(0,layer,h);
+#endif
     ++projections;
 }
 void hc_expert_b64(const PodHC& h,uint32_t* s=nullptr,unsigned epoch=0) {
@@ -94,6 +109,9 @@ void hc_expert_b64(const PodHC& h,uint32_t* s=nullptr,unsigned epoch=0) {
     assert(n.y_fp4.addr==v[0]+pod64.x_A4.offset && n.y_sf.addr==v[0]+pod64.x_A4_sf.offset);
     assert(n.y_fp8.addr==v[0]+pod64.input.acts.data.offset);
     assert(n.y_fp8_sf.addr==v[0]+pod64.input.acts.sf.offset);
+#ifdef MEGA_TPOT41_B64
+    numeric_hc(1,exps,h);
+#endif
 }
 template<bool Bias> void gate_b64(const Gate& g,uint32_t* ready=nullptr,unsigned epoch=0) {
     if (MEGA_V9_SYNC>=2) assert(epoch==gates+1 && uintptr_t(ready)==row(0)[kv::READ_IDS]);
@@ -111,6 +129,12 @@ template<bool Rms> void ep8_w4a4(bfloat16_t* out,int32_t* stats,const pod::layou
     assert(uintptr_t(sym.offsets)==v[1]);
     assert(uintptr_t(out)==v[10] && uintptr_t(stats)==v[11]);
     assert(uintptr_t(wt.l1.data)==v[2] && uintptr_t(wt.shared_l2.sf)==v[9]);
+#ifdef MEGA_TPOT41_B64
+    if (numeric) {
+        uintptr_t args[]={uintptr_t(out)};
+        numeric(3,exps,args);
+    }
+#endif
     ++exps;
 }
 }

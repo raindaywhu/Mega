@@ -506,11 +506,13 @@ def replay_backbone(package, tmp_path, policy, *, tpot=False):
         [
             "g++",
             "-std=c++20",
+            *(["-O2", "-Werror=invalid-offsetof"] if tpot else []),
             "-shared",
             "-fPIC",
             "-I.",
             "-Ireuse/include",
             "-Ireuse/flash/csrc",
+            f"-I{ROOT}",
             f"-I{ROOT}/csrc",
             f"-I{folder}",
             f"-DMEGA_V12_WO={policy[9] if len(policy) > 9 else 0}",
@@ -542,23 +544,7 @@ def replay_backbone(package, tmp_path, policy, *, tpot=False):
     if len(policy) > 3:
         profile = next(k for k, v in mpmd.V10_PROFILES.items() if v == (q, w, hc))
         scopes = mpmd.v10_scopes(stages, profile)
-    codes = dict(
-        grid="G",
-        vector="V",
-        cube="C",
-        team="T",
-        retired="R",
-        ticket="K",
-        tail="E",
-        pipe="",
-        heads="H",
-        scales="S",
-        rows="I",
-        cols="O",
-    )
-    expected = "".join(
-        codes[scope] + ("G" if name.endswith(".gate") else "") for name, scope in scopes.items()
-    )
+    expected = edge_sequence(scopes, True)
     # Last replay uses route capture. Compare the complete ordered edge
     # sequence, including the 40 diagnostic joins, not only its histogram.
     inner, pipeline = mpmd.V12_PROFILES["pipe"]
@@ -588,6 +574,26 @@ if {policy in ((0, 0, 0), pipe)}:
         ],
         cwd=ROOT,
         check=True,
+    )
+
+
+def edge_sequence(scopes, capture):
+    codes = dict(
+        grid="G",
+        vector="V",
+        cube="C",
+        team="T",
+        retired="R",
+        ticket="K",
+        tail="E",
+        pipe="",
+        heads="H",
+        scales="S",
+        rows="I",
+        cols="O",
+    )
+    return "".join(
+        codes[scope] + ("G" if capture and name.endswith(".gate") else "") for name, scope in scopes.items()
     )
 
 

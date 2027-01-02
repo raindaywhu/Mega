@@ -48,6 +48,26 @@ def generate(root: Path, out: Path):
         (out / f"{name}.inc").write_text(text, encoding="utf-8")
 
 
+def check_policy(schedule, tiles, inner, pipeline):
+    """Admit only the two independently replayed B64 configurations."""
+    for label, values in (
+        ("grid", ((0, 0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0))),
+        ("pipe", ((3, 1, 1, 1), (1, 64, 1), (1, 1, 1), (2, 1, 4))),
+    ):
+        names = (
+            ("sync", "peaks", "ahead", "window"),
+            ("q", "w", "hc"),
+            ("hc", "qkv", "wv"),
+            ("wo", "qa", "lead"),
+        )
+        if all(
+            given == dict(zip(keys, row, strict=True))
+            for given, keys, row in zip((schedule, tiles, inner, pipeline), names, values, strict=True)
+        ):
+            return label
+    raise ValueError("TPOT41 requires exact v9-grid or v12-pipe")
+
+
 def loaded_revision(lib, expected):
     import ctypes
 

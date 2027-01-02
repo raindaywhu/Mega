@@ -67,11 +67,12 @@ def validate(mode, records, binary):
     target = first.get("tpot41_target")
     if target is not None:
         if __package__:
-            from .tpot41 import REVISION
+            from .tpot41 import REVISION, check_policy
         else:
-            from tpot41 import REVISION
-        if target != REVISION or any(not p or any(p.values()) for p in (schedule, tiles, inner, pipeline)):
-            raise ValueError("invalid TPOT41 target or non-grid policy")
+            from tpot41 import REVISION, check_policy
+        if target != REVISION:
+            raise ValueError("invalid TPOT41 target")
+        check_policy(schedule, tiles, inner, pipeline)
     samples = first.get("event_us", [])
     if not isinstance(samples, list) or (samples and (not smoke or tiles is None or len(samples) > 99)):
         raise ValueError("invalid timing evidence")

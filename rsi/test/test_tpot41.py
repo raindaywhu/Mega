@@ -37,12 +37,73 @@ def test_source_and_super_lock(checkout, tmp_path):
     assert not (tmp_path / "tp41").exists()
 
 
-def test_source_grid(checkout, tmp_path):
-    from rsi import device, upstream
+def test_source_loop(checkout, tmp_path):
+    import ctypes as ct
+    import json
+
+    from rsi import device, mpmd, upstream
+    from rsi.test.tpot41_numeric import replay
 
     package = device.package(upstream.read_bundle(upstream.DEFAULT))
-    tpot41.generate(checkout, tmp_path / "tp41")
-    test_device.replay_backbone(package, tmp_path, (0, 0, 0), tpot=True)
+    inner, pipeline = mpmd.V12_PROFILES["pipe"]
+    tiles, local = mpmd.V11_PROFILES[inner]
+    spec = json.loads((test_device.ROOT / "mega/target40/mpmd.json").read_text())["entries"][
+        "mega_backbone40"
+    ]
+    reference = None
+    for pipe in (False, True):
+        work = tmp_path / ("pipe" if pipe else "grid")
+        tpot41.generate(checkout, work / "tp41")
+        profile = (3, 1, 1, *mpmd.V10_PROFILES[tiles], *local, *pipeline) if pipe else (0, 0, 0)
+        test_device.replay_backbone(package, work, profile, tpot=True)
+        path = str(work / "backbone.so")
+        lib = ct.CDLL(path)
+        lib.edge_sequence.restype = ct.c_char_p
+        stages = mpmd.backbone_grid(spec, ahead=pipe)
+        scopes = mpmd.v10_scopes(stages, tiles) if pipe else mpmd.v9_scopes(stages, 0, False)
+        assert mpmd.verify(mpmd.expand_grid(stages))["physical_units"] == 96
+        for width in (64, 128):
+            mpmd.v9_visibility(stages, scopes, width, tiles if pipe else "v9")
+        for capture in (False, True):
+            errors, outputs = replay(path, pipe, capture)
+            print("host_only", "pipe" if pipe else "grid", f"capture={capture}", errors, flush=True)
+            if reference is None:
+                reference = outputs
+            assert outputs == reference
+            assert lib.edge_sequence().decode() == test_device.edge_sequence(scopes, capture)
+
+
+def test_target_rejects_screen_before_dispatch(monkeypatch):
+    import sys
+
+    from rsi import v12
+
+    monkeypatch.setenv("MEGA_TPOT41_B64", "1")
+    dispatched = []
+    monkeypatch.setattr(v12, "run", lambda *args: dispatched.append(args))
+    for args in (["build", "matrix"], ["ep8", "both"], ["abba", "pipe", "both"], ["screen"]):
+        monkeypatch.setattr(sys, "argv", ["v12", *args])
+        with pytest.raises(SystemExit) as exc:
+            v12.main()
+        assert exc.value.code == 2
+    monkeypatch.setattr(sys, "argv", ["v12", "build", "pipe"])
+    v12.main()
+    assert dispatched == [("build", "pipe")]
+
+
+def test_v9_matrix_stops_before_grid(tmp_path):
+    import shutil
+    import subprocess
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy(test_device.ROOT / "scripts/v9.sh", scripts)
+    (scripts / "v8.sh").write_text("echo dispatch >> calls\n")
+    env = dict(os.environ, MEGA_TPOT41_B64="1")
+    for profile, rc in (("matrix", 2), ("full", 2), ("grid", 0)):
+        result = subprocess.run(["bash", scripts / "v9.sh", "build", profile], env=env)
+        assert result.returncode == rc
+    assert (tmp_path / "calls").read_text().splitlines() == ["dispatch"]
 
 
 def test_binary_identity():

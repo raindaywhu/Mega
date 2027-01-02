@@ -13,6 +13,7 @@ int asc_get_sub_block_id() {return 0;}
 struct dim3 {int x,y,z;};
 int calls[20], total, joins;
 #ifdef MEGA_TPOT41_B64
+#include "tests/host/tpot41_numeric.hpp"
 unsigned target_tails;
 void check_tail(const uint64_t*,unsigned,uint16_t*,uint16_t*,float*,float*,float*,float*);
 #endif
@@ -20,6 +21,11 @@ template<auto VF, class... Args> void asc_vf_call(dim3 grid, Args... args) {
     assert(grid.x==256);
     using namespace mega::v41;
 #ifdef MEGA_TPOT41_B64
+    if (numeric) {
+        numeric_vf::dispatch<VF,&kv::backbone::lookup>(args...);
+        numeric_vf::dispatch<VF,&kv::backbone::inject>(args...);
+        numeric_vf::dispatch<VF,&kv::backbone::collapse>(args...);
+    }
     if constexpr (std::is_same_v<decltype(VF),decltype(&kv::backbone::collapse)>)
         if constexpr (VF==&kv::backbone::collapse) check_tail(args...);
 #endif

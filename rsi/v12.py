@@ -59,6 +59,10 @@ def main():
     parser.add_argument("control", nargs="?", choices=V12_PROFILES)
     args = parser.parse_args()
     name = args.name or "pipe"
+    if os.getenv("MEGA_TPOT41_B64") == "1" and (
+        name != "pipe" or args.mode not in ("build", "ep8", "golden")
+    ):
+        parser.error("TPOT41 accepts only the single pipe profile for build, ep8 or golden")
     if args.control and args.mode != "abba":
         parser.error("control only applies to abba")
     if args.mode == "screen":

@@ -384,7 +384,22 @@ def test_rank_group_cannot_mix_synthetic_and_reference():
         )
     assert validate("ep8", records, "a")["tpot41_target"] == REVISION
     records[0]["schedule"]["sync"] = 1
-    with pytest.raises(ValueError, match="non-grid"):
+    with pytest.raises(ValueError, match="v9-grid or v12-pipe"):
+        validate("ep8", records, "a")
+    for r in records:
+        r.update(
+            schedule=dict(sync=3, peaks=1, ahead=1, window=1),
+            tiles=dict(q=1, w=64, hc=1),
+            inner=dict(hc=1, qkv=1, wv=1),
+            pipeline=dict(wo=2, qa=1, lead=4),
+        )
+    assert validate("ep8", records, "a")["tpot41_target"] == REVISION
+    records[0]["pipeline"]["lead"] = 2
+    with pytest.raises(ValueError, match="v9-grid or v12-pipe"):
+        validate("ep8", records, "a")
+    records[0]["pipeline"]["lead"] = 4
+    records[-1]["tpot41_target"] = None
+    with pytest.raises(ValueError, match="mixed TPOT41"):
         validate("ep8", records, "a")
     records = group()
     records[-1]["schedule"] = dict(sync=3, peaks=1, ahead=1, window=1)
