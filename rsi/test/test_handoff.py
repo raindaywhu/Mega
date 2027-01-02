@@ -104,11 +104,20 @@ def test_device_codes_are_not_wait_sites(tmp_path):
 
 def test_locked_metadata_waits():
     # Confirm the labels against the four printf sites in the pinned header, if present.
+    import os
+    from pathlib import Path
+
     from rsi import upstream
 
-    if not (upstream.DEFAULT / "files.json").exists():
+    key = "pod/deep_gemm/include/deep_gemm/comm/mega_moe.hpp"
+    if (upstream.DEFAULT / "files.json").exists():
+        source = upstream.read_bundle(upstream.DEFAULT)[key]
+    elif "MEGA_TEST_REUSE" in os.environ:
+        path = Path(os.environ["MEGA_TEST_REUSE"]) / "include/deep_gemm_pod/comm/mega_moe.hpp"
+        source = path.read_text().replace("deep_gemm_pod", "deep_gemm").replace("MEGA_POD_", "DEEP_GEMM_")
+        assert upstream.digest(source) == upstream.HASHES[key]
+    else:
         pytest.skip("optional pinned POD source check")
-    source = upstream.read_bundle(upstream.DEFAULT)["pod/deep_gemm/include/deep_gemm/comm/mega_moe.hpp"]
     lines = source.splitlines()
     for site, signal in {
         241: "POD_PRIOR_RETIREMENT",
@@ -175,3 +184,38 @@ def test_recorded_build_pair(tmp_path):
     for data in (b"", first, second + first, first + b"gap\n" + second, (first + second) * 2):
         log.write_bytes(data)
         assert handoff.trial(tmp_path)["build_sha256_prefixes"] is None
+
+
+def test_l0_offsets_one_forward(tmp_path):
+    (tmp_path / "commit").write_text("b" * 40)
+    lines = [
+        (f"[rank{r}]: " if c % 2 else "") + f"MEGA_L0_OFFSETS rank={r} core={c} compared=8 different=0"
+        for r in range(8)
+        for c in range(12)
+    ]
+
+    def run(rows, check="REVIEW_DEVICE"):
+        (tmp_path / "output.log").write_text("\r\n".join(rows))
+        snap = handoff.snapshot(run=tmp_path)
+        assert snap["check"] == check
+        assert all(x not in json.dumps(snap) for x in ("rank=", "core=", "private", "rank3"))
+        return snap["manual_ep8"].get("l0_offsets")
+
+    ok = run(lines[::-1], "SNAPSHOT_ONLY")
+    assert ok == dict(
+        senders=96, compared=768, different=0, duplicates=0, conflicts=0, malformed=0, status="MATCH"
+    )
+    failure = lines[0][:-1] + "8"
+    assert run([failure, *lines[1:]]) == dict(ok, status="MISMATCH", different=8)
+    assert run(lines[:-1]) == dict(ok, status="INCOMPLETE", senders=95, compared=760)
+    assert run(lines * 2) == dict(ok, status="INCOMPLETE", duplicates=96)
+    assert run(lines + [failure]) == dict(ok, status="INCOMPLETE", duplicates=1, conflicts=1, compared=760)
+    for bad in (
+        "[rank3]: " + lines[0],
+        lines[0] + " private",
+        lines[0][:-1] + "9",
+        lines[0].replace("=8 ", "=7 "),
+    ):
+        assert run(lines + [bad]) == dict(ok, status="INCOMPLETE", malformed=1)
+    assert run(["private"], "SNAPSHOT_ONLY") is None
+    assert run(lines + ["EC355"]) == ok

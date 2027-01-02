@@ -102,7 +102,7 @@ python3 rsi/loop.py status --state rsi/run-backbone-v12
 
 ## v12 主任务
 
-- **第五轮 EP8 计数等待**　若仍停在 [v12-ep8-pipe-03](https://github.com/raindaywhu/Mega/issues/1#issuecomment-8304346354)，保留越过 ec341 的现场组合，按[收发地址与等待分类](../docs/V12.md#ep8-counts)核对。下列旧故障只供回归定位。不要为工具更新切换在测工作树或重跑旧失败版本。
+- **第五轮 EP8 计数等待**　若仍停在 [v12-ep8-pipe-03](https://github.com/raindaywhu/Mega/issues/1#issuecomment-8304346354)，保留越过 ec341 的现场组合，按[收发地址与等待分类](../docs/V12.md#ep8-counts)核对。若尚无等价探针，可在独立诊断树参考[首层偏移对照](../docs/V12.md#l0-offsets)，只用原预算，不叠加实验。下列旧故障只供回归定位。不要为工具更新切换在测工作树或重跑旧失败版本。
 - **同步修复后首错 ec341**　现场已有等价方案时不重复改动。保留现场合编、AIV 发送修复及 pipe 配置，只验证在线 TopK 暂存布局。先按 [UB 检查与独立候选](../docs/V12.md#online-ub) 核对主机排序、重编产物的可用量及启动分配。容量不足不上板。通过后在原授权内先验证首个前向及五项重入，若再失败只报最早分歧，暂停矩阵。
 - **Flash 地址核对**　沿用同一产物做[只读布局对照](../docs/V12.md#flash-ub)。确认动态 UB 查询值与 Flash 手写指针是否同一地址基准，尤其核对 L0/L1 的高位访问。保持当前在线 Top512 单变量实验，不同时改 Flash 或增加设备轮次。
 - **EP8 首次同步超时**　对照[现场报告](https://github.com/raindaywhu/Mega/issues/1#issuecomment-8299326230)和[独立设备补丁 3ea2558](https://github.com/raindaywhu/Mega/commit/3ea2558fb0cbbd43ef65eb720a359d137c538b11)。若现场已做等价修改，沿用原候选，不重复打补丁或重跑。若尚未修复，只在保留合编改动的隔离候选中核对两处 AIV 发送。保持 flag 3、等待及组内握手不变。检查实际产物中 `edge<Vector>` 先由 MTE3 到达，再由 S 等待，随后通知组内 12。采集路径的 `join_grid` 还要核对前后组内 3。若仍超时，停止扩展实验，回传首个阻塞阶段和指令。另有[离线协议测试 4e5af78](https://github.com/raindaywhu/Mega/commit/4e5af788c21cf472ea28e65461c85837687eba83)，只在独立测试工作树使用。设备补丁待 950DT 验证。

@@ -47,6 +47,43 @@ def signals(data):
     return {key for key, pattern in SIGNALS.items() if re.search(pattern, data, re.I)}
 
 
+def offset_probe(data):
+    """One launch only. Count distinct senders, never infer missing or conflicting observations."""
+    marker = rb"MEGA_L0_OFFSETS"
+    pattern = re.compile(
+        rb"^(?:\[rank([0-7])\]:[ \t]*)?"
+        + marker
+        + rb" rank=([0-7]) core=([0-9]|1[01]) compared=8 different=([0-8])[ \t]*\r?$",
+        re.M,
+    )
+    unknown = sum(1 for _ in re.finditer(marker, data))
+    seen = {}
+    repeats = 0
+    for m in pattern.finditer(data):
+        tag, rank, core, different = m.groups()
+        if tag is not None and tag != rank:
+            continue
+        unknown -= 1
+        key = (rank, core)
+        if key in seen:
+            repeats += 1
+            if seen[key] != int(different):
+                seen[key] = None
+        else:
+            seen[key] = int(different)
+    stable = [n for n in seen.values() if n is not None]
+    complete = len(stable) == 96 and not repeats and not unknown
+    return dict(
+        senders=len(seen),
+        compared=8 * len(stable),
+        different=sum(stable),
+        duplicates=repeats,
+        conflicts=len(seen) - len(stable),
+        malformed=unknown,
+        status=("MISMATCH" if sum(stable) else "MATCH") if complete else "INCOMPLETE",
+    )
+
+
 def count_waits(data):
     """Aggregate observed messages. Duplicated prints are not independent device failures."""
     # POD prints the source but omits the destination. Only accept an explicit
@@ -138,6 +175,8 @@ def trial(root):
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 hints = signals(data)
                 extra["build_sha256_prefixes"] = recorded_build(data)
+                if data.find(b"MEGA_L0_OFFSETS") >= 0:
+                    extra["l0_offsets"] = offset_probe(data)
                 if "POD_SOURCE_COUNT" in hints:
                     extra["source_count_waits"] = count_waits(data)
     return dict(
@@ -158,6 +197,7 @@ def snapshot(state=None, run=None):
     c = result.get("controller", {})
     if (
         any(part["device_signals"] for part in result.values())
+        or result.get("manual_ep8", {}).get("l0_offsets", {}).get("status") in {"MISMATCH", "INCOMPLETE"}
         or c.get("unsafe")
         or c.get("status") in {"NPU_RUNTIME_ERROR", "NPU_TIMEOUT"}
     ):
