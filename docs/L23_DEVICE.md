@@ -90,6 +90,7 @@ CPU 需要 PyTorch、pytest 和支持 C++20 的 g++。不安装上游算子包�
 | 跨层 Attention | `python3 -u -m rsi.l2_l3 0 804 l2_l3_attn` | rc=0；`cases: 4`, `layers: [2,3]`, `max_relative_l2: 0.0216`, `negative_control: true` |
 | 回归（新种子） | `python3 -u -m rsi.l2_l3 0 9307 l2_l3_attn` | rc=0；`cases: 4`, `max_relative_l2: 0.0231`, `negative_control: true` |
 | 主机与设备回归 | `python3 -m pytest -q rsi/test/test_l23_device.py rsi/test/test_device.py rsi/test/test_pod.py` | 26 passed；KV coherence 标记改为设备侧 `KV_VOL`，`index_score` 主机头切片恢复 |
+| 探针翻译单元重编 | 毕昇重编 `score_probe`、`hc_gate_probe`、`pod_a4_probe`（`build/reuse`，复用参数） | 3/3 rc=0；修复后的 `kv_core.hpp`/`index_score.hpp` 不再破坏主机与设备共用头 |
 
 本轮修复的两个设备问题：
 
