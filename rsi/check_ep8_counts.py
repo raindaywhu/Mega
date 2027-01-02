@@ -71,4 +71,11 @@ def audit(model):
         if len(hits) != 1 or (offset is not None and hits[0] != offset):
             raise ValueError("ambiguous or inconsistent packed SymBuffer")
         offset = hits[0]
-    return {"roots": len(bindings), "peer_deltas": len(spans), "records": 40}
+    # Count offset 33024 and the 512-byte source stride preserve alignment.
+    # The 32-byte ABI check above remains sufficient for the address audit.
+    return {
+        "roots": len(bindings),
+        "peer_deltas": len(spans),
+        "records": 40,
+        "all_roots_aligned_128": all(start % 128 == 0 for start, _ in spans),
+    }

@@ -114,6 +114,11 @@ def offset_probe(data):
 
 def count_waits(data, *, owner_init=False):
     """Aggregate observed messages. Duplicated prints are not independent device failures."""
+    return _count_reports(data, owner_init=owner_init)["source_count_waits"]
+
+
+def _count_reports(data, *, owner_init):
+    """Keep the original message summary independent of conditional sector geometry."""
     # POD prints the source but omits the destination. Only accept an explicit
     # same-line worker prefix in the single-node rank == LOCAL_RANK harness.
     tagged = re.compile(
@@ -127,6 +132,8 @@ def count_waits(data, *, owner_init=False):
     if not owner_init:
         summary.update(sender_bypasses_epoch=0, receiver_passed_epoch=0)
     senders, words = set(), set()
+    split, single = {}, set()
+    split_messages = single_messages = 0
     for match in tagged.finditer(data):
         dst, core, expert, source = map(int, match.groups())
         try:
@@ -135,16 +142,37 @@ def count_waits(data, *, owner_init=False):
             continue
         summary["unknown"] -= 1
         summary["remote"] += path["remote"]
+        # With 128-byte root alignment, each 128-word source slice begins
+        # on a sector boundary. Only live words count in the tail sector.
+        begin = expert // 32 * 32
+        key = (dst, source, begin)
+        sender = (48 * dst + expert) // 32
+        if (48 * dst + begin) // 32 != (48 * dst + min(begin + 31, 47)) // 32:
+            split_messages += 1
+            split.setdefault(key, set()).add(sender)
+        else:
+            single_messages += 1
+            single.add(key)
         if owner_init:
             # Distinct coordinates in this capture, not counts of lost messages.
-            senders.add((source, (48 * dst + expert) // 32))
+            senders.add((source, sender))
             words.add((source, dst, expert))
         else:
             summary["sender_bypasses_epoch"] += not path["sender_waits_epoch"]
             summary["receiver_passed_epoch"] += path["receiver_passed_local_epoch_wait"]
     if owner_init:
         summary.update(distinct_senders=len(senders), distinct_words=len(words))
-    return summary
+    return dict(
+        source_count_waits=summary,
+        count_sectors_if_aligned=dict(
+            split_messages=split_messages,
+            single_messages=single_messages,
+            unknown=summary["unknown"],
+            distinct_split=len(split),
+            distinct_single=len(single),
+            split_with_both_senders=sum(len(owners) == 2 for owners in split.values()),
+        ),
+    )
 
 
 def recorded_build(data):
@@ -212,7 +240,7 @@ def trial(root, *, owner_init=False):
                 if hints & {"POD_LOCAL_WAIT", "POD_PEER_WAIT"}:
                     extra["scalar_waits"] = scalar_waits(data)
                 if "POD_SOURCE_COUNT" in hints:
-                    extra["source_count_waits"] = count_waits(data, owner_init=owner_init)
+                    extra.update(_count_reports(data, owner_init=owner_init))
     if owner_init:
         extra["owner_init_selected"] = True
         extra["unexpected_epoch_wait"] = "POD_LOCAL_EPOCH" in hints

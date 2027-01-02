@@ -158,9 +158,17 @@ def test_rank_interleaving_and_incomplete_evidence(tmp_path, monkeypatch, capsys
     assert report["source_count_waits"] == dict(
         messages=7, unknown=5, remote=1, sender_bypasses_epoch=1, receiver_passed_epoch=1
     )
+    assert report["count_sectors_if_aligned"] == dict(
+        split_messages=0,
+        single_messages=2,
+        unknown=5,
+        distinct_split=0,
+        distinct_single=2,
+        split_with_both_senders=0,
+    )
 
 
-def test_all_ep8_wait_coordinates():
+def test_all_ep8_wait_coordinates(tmp_path):
     raw = b"".join(
         f"[rank{d}]: MegaMoE source count timeout: core={e % 32} expert={e} source={s}\n".encode()
         for d in range(8)
@@ -170,6 +178,40 @@ def test_all_ep8_wait_coordinates():
     assert handoff.count_waits(raw) == dict(
         messages=3072, unknown=0, remote=2688, sender_bypasses_epoch=256, receiver_passed_epoch=1408
     )
+    (tmp_path / "commit").write_text("a" * 40)
+    (tmp_path / "output.log").write_bytes(raw)
+    for owner in (False, True):
+        assert handoff.trial(tmp_path, owner_init=owner)["count_sectors_if_aligned"] == dict(
+            split_messages=1024,
+            single_messages=2048,
+            unknown=0,
+            distinct_split=32,
+            distinct_single=96,
+            split_with_both_senders=32,
+        )
+
+
+def test_sector_coverage_keeps_source_destination_and_tail_separate(tmp_path):
+    (tmp_path / "commit").write_text("a" * 40)
+    log = tmp_path / "output.log"
+
+    def line(d, s, e):
+        return f"[rank{d}]: MegaMoE source count timeout: core={e % 32} expert={e} source={s}\n".encode()
+
+    raw = line(1, 0, 15) * 2 + line(1, 1, 16) + line(3, 0, 31) + line(1, 0, 32) + line(1, 0, 47)
+    log.write_bytes(raw + b"MegaMoE source count timeout: incomplete\n")
+    assert handoff.trial(tmp_path)["count_sectors_if_aligned"] == dict(
+        split_messages=4,
+        single_messages=2,
+        unknown=1,
+        distinct_split=3,
+        distinct_single=1,
+        split_with_both_senders=0,
+    )
+    log.write_bytes(raw + line(1, 0, 16))
+    assert handoff.trial(tmp_path)["count_sectors_if_aligned"]["split_with_both_senders"] == 1
+    log.write_bytes(b"MegaMoE metadata count timeout: rank=1 core=0 packed_count=0x0\n")
+    assert "count_sectors_if_aligned" not in handoff.trial(tmp_path)
 
 
 def test_recorded_build_pair(tmp_path):

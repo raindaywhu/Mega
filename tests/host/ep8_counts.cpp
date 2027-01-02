@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdio>
 #include <map>
+#include <set>
 
 using deep_gemm_pod::kNumAICores;
 using deep_gemm_pod::kL2SectorBytes;
@@ -59,7 +60,12 @@ int main() {
         }
     }
     assert(sent.size()==3072);
-    unsigned bypass=0, empty=0;
+    // Group actual generated stores by destination and aligned physical sector.
+    std::map<Key,std::set<unsigned>> owners;
+    for (const auto& [key,record]:sent)
+        owners[{key.first,key.second/kL2SectorBytes}].insert(record.first);
+    assert(owners.size()==128);
+    unsigned bypass=0, empty=0, split=0;
     for (unsigned dst=0; dst<8; ++dst) {
         const uint64_t buffer=0x800000000ull;
         for (uint32_t core_idx=0; core_idx<32; ++core_idx)
@@ -72,13 +78,16 @@ int main() {
             assert(it!=sent.end());
             auto [sender,value]=it->second;
             assert(sender==(dst*48+local_expert_idx)/32);
+            unsigned publishers=owners.at({dst,off/kL2SectorBytes}).size();
+            assert(publishers==((dst%2 && local_expert_idx<32) ? 2u : 1u));
+            split+=publishers==2;
             assert(value==(layout::kCountArrivalBit | (local_expert_idx<6 ? 8u : 0u)));
             empty+=value==layout::kCountArrivalBit;
             bypass+=sender==0;
             sent.erase(it);
         }
     }
-    assert(sent.empty() && bypass==256 && empty==2688);
+    assert(sent.empty() && bypass==256 && empty==2688 && split==1024);
     std::printf("host_only words=3072 bypass=%u zero_count=%u count_offset=%llu\n",
                 bypass,empty,(unsigned long long)kWorkspace.expert_recv_count.offset);
 }

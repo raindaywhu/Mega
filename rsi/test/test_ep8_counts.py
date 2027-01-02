@@ -96,7 +96,9 @@ def fixture(nroots):
 @pytest.mark.parametrize("nroots", [2, 40])
 def test_readback(nroots):
     model = fixture(nroots)
-    assert counts.audit(model) == dict(roots=nroots, peer_deltas=8 * nroots, records=40)
+    assert counts.audit(model) == dict(
+        roots=nroots, peer_deltas=8 * nroots, records=40, all_roots_aligned_128=True
+    )
     model.roots[0][1][7] += 32
     with pytest.raises(ValueError, match="delta"):
         counts.audit(model)
@@ -104,6 +106,15 @@ def test_readback(nroots):
     model.records[-1, 48] ^= 1
     with pytest.raises(ValueError, match="SymBuffer"):
         counts.audit(model)
+
+
+@pytest.mark.parametrize("shift", [32, 64, 96])
+def test_legal_peer_can_invalidate_sector_geometry(shift):
+    model = fixture(2)
+    buf, delta = model.roots[-1]
+    buf.handle.buffer_ptrs[7] += shift
+    delta[7] += shift
+    assert counts.audit(model)["all_roots_aligned_128"] is False
 
 
 def test_peer_alias():
