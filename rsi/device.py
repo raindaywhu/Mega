@@ -643,6 +643,37 @@ def dg_stage(src, name, arg, repo="deepgemm"):
 POD_STAGES = {"mega_mhc.hpp": "mega_mhc_dual_stage", "mega_moe.hpp": "mega_moe_a4_stage"}
 
 
+def pod_reduce_cap(stage):
+    """Bound only non-LL EP8 AIV1 early combine. Preserve the final drain and event rings."""
+    original = (
+        "    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, "
+        "rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));"
+    )
+    bounded = """#if defined(MEGA_BACKBONE) && !MEGA_POD_PACKED_COMBINE && !MEGA_POD_COMBINE_URMA
+    constexpr bool kBoundEarlyCombine = !kLowLatency && !kRMSNorm && kConfig.native_a4 &&
+        std::is_same_v<rmsnorm_type, bfloat16_t> && kConfig.pod_union_sync == layout::PodUnionSync::kOff &&
+        kConfig.num_ranks == 8 && kConfig.num_experts == 384 && kConfig.num_shared_experts == 1 &&
+        kConfig.num_max_tokens_per_rank == 64 && kConfig.num_topk == 6 &&
+        kConfig.hidden == 5120 && kConfig.intermediate_hidden == 2304;
+#else
+    constexpr bool kBoundEarlyCombine = false;
+#endif
+    // This candidate requires the same UB origin and at least 225792 launch bytes.
+    constexpr uint32_t kEarlyCombineEnd = kBoundEarlyCombine ? 225792u : UBSizeBytes;
+    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(
+        ub_push_token.offset(kNumPushStagesWithEarlyReduce), kEarlyCombineEnd);
+    static_assert(!kBoundEarlyCombine || (kEarlyCombineEnd <= UBSizeBytes &&
+        ub_reduce_inputs.addr == 179264 && ub_reduce_inputs.shape_n == 1536 &&
+        ub_reduce_inputs.offset(kNumReduceStages) == 222272 &&
+        ub_reduce_inputs.offset(kNumReduceStages) <= kEarlyCombineEnd), "Recheck EP8 combine UB");"""
+    return once(stage, original, bounded)
+
+
+def pod_stage(src, name):
+    stage = pod_header(src, name)
+    return pod_reduce_cap(stage) if name == "mega_moe.hpp" else stage
+
+
 def pod_header(src, name):
     # The upstream package build renames includes and C++ namespaces. Isolate
     # the JIT switches as well so A8 and A4 can coexist in one translation unit.
@@ -860,7 +891,7 @@ def generate(bank):
         text = add(
             "include/deep_gemm_pod/" + name,
             "pod/" + DG_ROOT + name,
-            lambda src, name=name: pod_header(src, name),
+            lambda src, name=name: pod_stage(src, name),
         )
         todo.update(set(re.findall(r'^\s*#include [<"]deep_gemm_pod/([^>"]+)[>"]', text, re.M)) - seen)
 

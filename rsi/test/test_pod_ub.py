@@ -21,14 +21,14 @@ def test_locked_geometry(tmp_path, monkeypatch, capsys):
     if not (reuse / include / "common.hpp").exists():
         if not (pod.upstream.DEFAULT / "files.json").exists():
             pytest.skip("requires pinned POD source bank or generated headers")
-        bundle = pod.upstream.read_bundle(pod.upstream.DEFAULT)
+        bundle = pod.device.generate(pod.upstream.read_bundle(pod.upstream.DEFAULT))
     for name in pod.HEADERS:
         dst = tmp_path / "build/reuse" / include / name
         dst.parent.mkdir(exist_ok=True, parents=True)
         if bundle is None:
             shutil.copyfile(reuse / include / name, dst)
         else:
-            dst.write_text(pod.device.pod_header(bundle["pod/" + pod.device.DG_ROOT + name], name))
+            dst.write_text(bundle[(include / name).as_posix()])
     for name in ("ep8_w4a4.hpp", "chain_entry.hpp"):
         path = Path("csrc/target40") / name
         (tmp_path / path).parent.mkdir(exist_ok=True, parents=True)
@@ -45,7 +45,9 @@ def test_locked_geometry(tmp_path, monkeypatch, capsys):
         assert pod.main() == rc
         return json.loads(capsys.readouterr().out)
 
-    result = check(225792, 1)
+    stage = tmp_path / "build/reuse" / include / "mega_moe.hpp"
+    bounded = pod.upstream.digest(stage.read_text()) == pod.BOUNDED_SHA
+    result = check(225792, 0 if bounded else 1)
     assert result["status"] == "HOST_LAYOUT_ONLY" and result["final_reserved_end"] == 143360
     old = result["locked"]
     assert old["reserved_end"] == 261696 and old["margin"] == -25152
@@ -54,13 +56,21 @@ def test_locked_geometry(tmp_path, monkeypatch, capsys):
         dict(channel=2944, width=2176, start=220480, end=250944),
     ]
     model = result["capped_model"]
+    if bounded:
+        assert result["active_layout"] == model
+        assert check(222271, 1)["active_layout"]["margin"] == -1
+        assert check(222272, 0)["active_layout"]["margin"] == 0
+        assert check(226240, 0)["active_layout"] == {**model, "margin": 3968}
+        original = pod.headers(tmp_path / "build/reuse")["mega_moe.hpp"]
+        assert pod.upstream.digest(original) == pod.STAGE_SHA
+    else:
+        assert result["active_layout"] == old
     assert [v["width"] for v in model["chunks"]] == [1536, 1536, 1536, 512]
     assert model["packed_end"] == 222272 and model["margin"] == 3520
-    assert check(226240, 1)["capped_model"]["packed_end"] == 225856
+    assert check(226240, 0 if bounded else 1)["capped_model"]["packed_end"] == 225856
     assert check(250944, 0)["locked"]["margin"] == 0
     assert check(179264, 1)["capped_model"] is None
     check(0, 2)
-    stage = tmp_path / "build/reuse" / include / "mega_moe.hpp"
     stage.write_text(stage.read_text() + "// drift")
     check(225792, 2)
 
