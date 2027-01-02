@@ -11,7 +11,7 @@ from rsi import check_pod_ub, device, upstream
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_shared_and_route_dependencies(tmp_path):
+def locked_pod_header(tmp_path):
     check_pod_ub.check_binding(ROOT)
     reuse = Path(os.environ.get("MEGA_TEST_REUSE", ROOT / "build/reuse"))
     include = reuse / "include/deep_gemm_pod"
@@ -39,6 +39,11 @@ def test_shared_and_route_dependencies(tmp_path):
         dst.parent.mkdir(exist_ok=True, parents=True)
         dst.write_text(header(name))
 
+    return header
+
+
+def test_shared_and_route_dependencies(tmp_path):
+    header = locked_pod_header(tmp_path)
     # Slice only the pinned definitions, excluding device intrinsic headers.
     select = check_pod_ub.select
     sched = header("scheduler/mega_moe.hpp")

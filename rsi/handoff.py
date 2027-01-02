@@ -34,6 +34,11 @@ SIGNALS = {
     "POD_PRIOR_RETIREMENT": rb"MegaMoE prior retirement timeout:(?![ \t]*rank=%)",
     "POD_LOCAL_EPOCH": rb"MegaMoE local route initialization timeout:(?![ \t]*rank=%)",
     "POD_SOURCE_COUNT": SOURCE_COUNT,
+    # Require the fixed runtime line ending. Compiler excerpts include a literal backslash-n.
+    **{
+        "POD_ROUTE_" + site.upper(): rb"\bMEGA_EP8_ROUTE_OOB site=" + site.encode() + rb"[ \t]*(?:\r?\n|\Z)"
+        for site in ("send", "inverse", "pull")
+    },
     "POD_METADATA_COUNT": rb"MegaMoE metadata count timeout:(?![ \t]*rank=%)",
     "DEVICE_TIMEOUT": rb"(?:ai[ ]?core|npu|hccl) timeout|device task exception|watchdog timeout",
 }

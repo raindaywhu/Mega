@@ -338,3 +338,21 @@ def test_owner_init_exhaustive_coordinates():
     assert handoff.count_waits(raw, owner_init=True) == dict(
         messages=3072, unknown=0, remote=2688, distinct_senders=96, distinct_words=3072
     )
+
+
+def test_route_guard_sites_are_fixed_labels(tmp_path):
+    (tmp_path / "commit").write_text("a" * 40)
+    path = tmp_path / "output.log"
+    path.write_bytes(
+        b"[rank3]: MEGA_EP8_ROUTE_OOB site=send\r\n"
+        b"MEGA_EP8_ROUTE_OOB site=inverse\n"
+        b"MEGA_EP8_ROUTE_OOB site=pull"
+    )
+    out = handoff.snapshot(run=tmp_path)
+    assert out["check"] == "REVIEW_DEVICE"
+    assert out["manual_ep8"]["device_signals"] == ["POD_ROUTE_INVERSE", "POD_ROUTE_PULL", "POD_ROUTE_SEND"]
+    assert "rank3" not in json.dumps(out)
+    assert not handoff.signals(
+        b'printf("MEGA_EP8_ROUTE_OOB site=send\\n");\n'
+        b"MEGA_EP8_ROUTE_OOB site=pull_extra\nMEGA_EP8_ROUTE_OOB site=other\n"
+    )
