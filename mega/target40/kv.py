@@ -33,7 +33,7 @@ def score_partition(length):
 class KVPair:
     """Own all pointers through stream completion. No allocation inside launch."""
 
-    def __init__(self, pages=10, *, device="cpu", library=None, padding=(128, 64, 256)):
+    def __init__(self, pages=10, *, device="cpu", library=None, padding=(128, 64, 256), _compact=False):
         if not 0 < pages <= 8192 or len(padding) != 3 or any(p < 0 or p % 32 for p in padding):
             raise ValueError("invalid page count or pitch padding")
         self.device = torch.device(device)
@@ -70,7 +70,7 @@ class KVPair:
             "long": (u, B * pages, self.pitch),
             "index": (u, B * pages, self.ipitch),
             "swa": (u, 2 * B, self.wpitch),
-            "logits": (b, B, self.stride),
+            "logits": (b, 16) if _compact else (b, B, self.stride),
             "topk2": (i, B, 512),
             "mapped": (i, B, 512),
             "topk3_read": (i, B, 512),
@@ -129,6 +129,8 @@ class KVPair:
         self.ready = True
 
     def launch(self, eps=EPS):
+        if self.data["logits"].numel() != B * self.stride:
+            raise ValueError("materialized scores required for KV diagnostics")
         if not self.ready or not 0 < eps <= 1:
             raise ValueError("configure validated metadata first")
         if self.addresses != tuple(x.data_ptr() for x in self.data.values()):

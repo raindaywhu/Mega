@@ -62,3 +62,51 @@ extern "C" void host_index_codes(const float* x, uint8_t* index, uint8_t* kv) {
 extern "C" void host_prepare(Table t, float* projected, uint16_t* q, float* rope, int32_t* pos) {
     for (unsigned b=0;b<64;++b) prepare_index(t,b,projected,q,rope,pos);
 }
+
+// Replay the paged MQA three-score-stage (MAD_M=64) AIV ownership rule on CPU.
+// The input score planes below are fixtures, not a v7 device allocation.
+extern "C" void host_online(Table t,unsigned pages,unsigned stride,uint64_t* partial) {
+    auto* cuts=ptr<unsigned>(t,PARTITION);
+    for (unsigned q=0;q<64;++q) online::clear(partial,q);
+    for (unsigned team=0;team<32;++team) {
+        unsigned tile=0;
+        for (unsigned q=cuts[2*team]; q<64 && q<=cuts[2*team+2]; ++q) {
+            uint64_t scratch[2][online::Scratch/8];
+            bool fresh[2]={true,true};
+            unsigned start=q==cuts[2*team] ? cuts[2*team+1] : 0;
+            unsigned end=q==cuts[2*team+2] ? cuts[2*team+3] : ptr<unsigned>(t,LENGTH)[q];
+            for (unsigned off=start;off<end;off+=512) {
+                unsigned sub=((tile++ + 2)/3)&1;
+                online::feed(scratch[sub],ptr<uint16_t>(t,LOGITS)+q*stride+off,off,
+                    end-off<512 ? end-off : 512,fresh[sub]);
+                fresh[sub]=false;
+            }
+            for (unsigned s=0;s<2;++s)
+                if (!fresh[s]) online::flush(scratch[s],partial,q,team,s);
+        }
+    }
+    uint64_t scratch[1024];
+    for (unsigned q=0;q<64;++q) online::finish(t,q,pages,partial,scratch);
+}
+
+extern "C" void host_publish(Table t,unsigned pages,unsigned pitch,unsigned ipitch,float eps,
+                              float* projected,uint16_t* q,float* rope,int32_t* pos) {
+    float tmp[2048];
+    for (unsigned b=0;b<64;++b) publish_row(t,b,pages,pitch,ipitch,eps,tmp,projected,q,rope,pos);
+}
+extern "C" void host_v7(Table t,unsigned pages,unsigned pitch,unsigned ipitch,unsigned wpitch,
+                         unsigned stride,float* projected,uint16_t* q,float* rope,int32_t* pos,
+                         uint64_t* partial,uint16_t* oracle_scores) {
+    host_publish(t,pages,pitch,ipitch,1e-6f,projected,q,rope,pos);
+    uint64_t fixture[COUNT];
+    for (unsigned i=0;i<COUNT;i++) fixture[i]=t[i];
+    if (partial) fixture[LOGITS]=reinterpret_cast<uintptr_t>(oracle_scores);
+    uint32_t sort[2048];
+    for (unsigned b=0;b<64;++b) {
+        store_window_fp8(t,b,0,wpitch);
+        store_window_fp8(t,b,1,wpitch);
+        score(fixture,b,pages,ipitch,stride);
+        if (!partial) select_lean(t,b,pages,pitch,stride,sort);
+    }
+    if (partial) host_online(fixture,pages,stride,partial);
+}

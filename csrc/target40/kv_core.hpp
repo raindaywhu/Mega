@@ -132,11 +132,11 @@ KV_FN unsigned index_code(float x) {
 // L2 Q-B returns [64, 32768+4096]. Leave the 64 attention heads in place.
 // Each active lane packs one index head's 32-channel group, using its own
 // RoPE tail. Scales are interleaved by pair as required by paged MQA.
-KV_VF void prepare_index(Table t, unsigned b, KV_GM const float* projected,
+KV_FN void pack_index(Table t, unsigned b, KV_GM const float* projected,
                          KV_GM const uint16_t* q, KV_GM const float* rotations,
                          KV_GM const int32_t* positions) {
     auto* c2 = projected+uint64_t(b)*1056;
-    KV_FOR(i,1024) ptr<float>(t,PROJ)[b*1024+i]=c2[i];
+
     KV_FOR(h,32) {
         // BF16 weights_proj then width^-0.5 * heads^-0.5 = 1/64.
         ptr<uint16_t>(t,WEIGHT)[b*32+h]=round_bf(rounded(c2[1024+h])*(1.f/64));
@@ -203,14 +203,14 @@ KV_FN void store_window_fp8(Table t, unsigned b, unsigned layer, unsigned pitch)
     }
 }
 
-KV_VF void produce(Table t, unsigned b, unsigned pages, unsigned pitch, unsigned ipitch,
-                   unsigned wpitch, float eps, Scratch tmp) {
+KV_FN void produce_row(Table t, unsigned b, unsigned pages, unsigned pitch, unsigned ipitch,
+                   unsigned wpitch, float eps, Scratch tmp, KV_GM const float* curr) {
     if (wpitch) store_window_fp8(t, b, 0, wpitch);
     unsigned append = ptr<unsigned>(t, APPEND)[b];
     unsigned n = ptr<unsigned>(t,LENGTH)[b];
     unsigned slot = (2*n - append) & 31;
     auto* ring = ptr<float>(t, RING) + (b*32 + (slot & ~1u))*1024;
-    auto* curr = ptr<float>(t, PROJ) + b*1024;
+
     // One decode token per request. A completed pair reads its predecessor;
     // an even position becomes the predecessor for the next invocation.
     KV_FOR(i, 1024) ring[append*1024+i] = curr[i];
@@ -239,6 +239,26 @@ KV_VF void produce(Table t, unsigned b, unsigned pages, unsigned pitch, unsigned
     store_index(tmp+640,ptr<uint8_t>(t,INDEX_K)+uint64_t(id/64)*ipitch,id%64);
 }
 
+KV_VF void prepare_index(Table t, unsigned b, KV_GM const float* projected,
+                         KV_GM const uint16_t* q, KV_GM const float* rotations,
+                         KV_GM const int32_t* positions) {
+    KV_FOR(i,1024) ptr<float>(t,PROJ)[b*1024+i]=projected[b*1056+i];
+    pack_index(t,b,projected,q,rotations,positions);
+}
+KV_VF void produce(Table t, unsigned b, unsigned pages, unsigned pitch, unsigned ipitch,
+                   unsigned wpitch, float eps, Scratch tmp) {
+    produce_row(t,b,pages,pitch,ipitch,wpitch,eps,tmp,ptr<float>(t,PROJ)+b*1024);
+}
+// Independent reads of the projection. No GM copy or producer/consumer
+// fence between the two phases. Only this AIV writes its ring and query.
+KV_VF void publish_row(Table t,unsigned b,unsigned pages,unsigned pitch,unsigned ipitch,
+                       float eps,Scratch tmp,KV_GM const float* projected,
+                       KV_GM const uint16_t* q,KV_GM const float* rotations,
+                       KV_GM const int32_t* positions) {
+    pack_index(t,b,projected,q,rotations,positions);
+    produce_row(t,b,pages,pitch,ipitch,0,eps,tmp,projected+b*1056);
+}
+
 // Descending BF16 score, then increasing logical row. +0 and -0 tie.
 // Keep only 512 winners between chunks. No padding sentinel can outrank a
 // valid finite score. The sort carries full 32-bit IDs even beyond 64K rows.
@@ -264,8 +284,8 @@ KV_FN void read_row(Table t, unsigned b, unsigned pitch, int id, unsigned tap) {
     }
 }
 
-KV_VF void select_rows(Table t, unsigned b, unsigned pages, unsigned pitch,
-                       unsigned stride, KV_UB uint32_t* key) {
+KV_FN void select_impl(Table t, unsigned b, unsigned pages, unsigned pitch,
+                       unsigned stride, KV_UB uint32_t* key,bool diagnostic) {
     auto* ids = key+1024;
     auto* logit = ptr<uint16_t>(t,LOGITS) + uint64_t(b)*stride;
     unsigned n = ptr<unsigned>(t,LENGTH)[b];
@@ -302,7 +322,13 @@ KV_VF void select_rows(Table t, unsigned b, unsigned pages, unsigned pitch,
         ptr<int>(t,IDS)[b*512+i] = int(ids[i]);
         ptr<int>(t,MAPPED)[b*512+i] = ids[i]<n ? int(physical(t,b,pages,ids[i])) : -1;
     }
-    read_row(t,b,pitch,n ? int(physical(t,b,pages,ids[0])) : -1,KV2);
+    if (diagnostic) read_row(t,b,pitch,n ? int(physical(t,b,pages,ids[0])) : -1,KV2);
+}
+KV_VF void select_rows(Table t,unsigned b,unsigned pages,unsigned pitch,unsigned stride,KV_UB uint32_t* key) {
+    select_impl(t,b,pages,pitch,stride,key,true);
+}
+KV_VF void select_lean(Table t,unsigned b,unsigned pages,unsigned pitch,unsigned stride,KV_UB uint32_t* key) {
+    select_impl(t,b,pages,pitch,stride,key,false);
 }
 
 KV_VF void consume(Table t, unsigned b, unsigned pages, unsigned pitch, unsigned wpitch) {
@@ -328,6 +354,7 @@ KV_VF void read_windows(Table t, unsigned b, unsigned wpitch) {
             round_bf(unpack8(row[i])*power(row[512+i/32]));
     }
 }
+#include "online.inc"
 } // namespace mega::v41::kv
 #undef KV_FN
 #undef KV_VF

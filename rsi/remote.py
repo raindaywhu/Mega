@@ -176,6 +176,8 @@ def edge_check(d, device):
 
 def pair_check(d, device, stage):
     args = [sys.executable, "-m", "rsi.l2_l3", str(device), "804", stage]
+    if stage == "v7":
+        args = [sys.executable, "tests/target40/v7.py", str(device)]
     try:
         rc, log = call(args, d, 180)
     except TimeoutError:
@@ -189,7 +191,7 @@ def pair_check(d, device, stage):
             if (
                 isinstance(info, dict)
                 and info.get("negative_control") is True
-                and info.get("cases") == 4
+                and info.get("cases") == (8 if stage == "v7" else 4)
                 and isinstance(info.get("evidence"), dict)
                 and info["evidence"].get("stage") == stage
             ):
@@ -206,7 +208,10 @@ def preflight(req, d, root, stack):
     report = dict(packages=packages, builds=reports, model_verified=False, trace_verified=False)
     # Independent probes diagnose other groups even if one specialization fails.
     probe_paths = sorted((d / "build/reuse").glob("*_probe.asc"))
-    for source in [p.relative_to(d).as_posix() for p in probe_paths] + ["csrc/target40.asc"]:
+    sources = [p.relative_to(d).as_posix() for p in probe_paths] + ["csrc/target40.asc"]
+    if (d / "csrc/chain_ep8.asc").is_file():
+        sources.extend(["csrc/pod_ep8.asc", "csrc/chain_ep8.asc"])
+    for source in sources:
         dest = "build/" + Path(source).stem + ".so"
         args = build_args(root, source, dest, reuse=True)
         try:
@@ -223,11 +228,15 @@ def preflight(req, d, root, stack):
     if not device_lock(stack, req["device"]):
         return dict(status="DEVICE_BUSY", **report)
     os.environ["TASK_QUEUE_ENABLE"] = "0"
+    os.environ["PYTHONPATH"] = str(d) + os.pathsep + os.environ.get("PYTHONPATH", "")
     result = edge_check(d, req["device"])
     if result["status"] == "EDGE_PASS" and (d / "tests/target40/l2_l3_kv.py").is_file():
         report["cross_layer"] = {}
         report["flash_wo_b64"] = result["detail"]
-        for stage in ("l2_l3_kv", "l2_l3_attn"):
+        checks = ["l2_l3_kv", "l2_l3_attn"]
+        if (d / "tests/target40/v7.py").is_file():
+            checks.append("v7")
+        for stage in checks:
             trial = pair_check(d, req["device"], stage)
             report["cross_layer"][stage] = trial
             if trial["status"] != "EDGE_PASS":
@@ -262,6 +271,11 @@ def develop(req, d, root, stack):
         if edge["status"] != "EDGE_PASS":
             return edge
         results["flash_wo_b64"] = edge["detail"]
+        if (d / "tests/target40/v7.py").is_file():
+            ab = pair_check(d, device, "v7")
+            if ab["status"] != "EDGE_PASS":
+                return ab
+            results["v7"] = ab["detail"]
     # Smoke-test the newest slice, run its predecessors, then repeat the same
     # frozen candidate and driver with a fresh seed in a fresh test process.
     current, *previous = reversed(req["checks"])
@@ -389,6 +403,7 @@ def execute(req):
                 "docs/DEVICE_REUSE.md",
                 "docs/POD_A4W4.md",
                 "docs/L23_DEVICE.md",
+                "docs/V7.md",
             )
             .decode()
             .splitlines()

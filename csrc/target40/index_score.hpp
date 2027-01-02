@@ -21,4 +21,10 @@ __aicore__ inline void index_score(const ScoreArgs& a) {
         a.queries, a.table_stride, a.page_bytes, a.q, a.q_scales,
         a.cache, a.weights, a.logits, a.lengths, a.table, a.indices, a.metadata);
 }
+
+__aicore__ inline void index_score_online(const ScoreArgs& a) {
+    deep_gemm::paged_mqa_logits_impl_stage<true,32,128,64,512,64,2,2,4,false,true>(
+        a.queries,a.table_stride,a.page_bytes,a.q,a.q_scales,
+        a.cache,a.weights,a.logits,a.lengths,a.table,a.indices,a.metadata);
+}
 } // namespace mega::v41

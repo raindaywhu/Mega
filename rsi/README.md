@@ -6,7 +6,7 @@
 
 ## 从旧任务切换
 
-本版新起点是 L2→L3，默认目录为 `rsi/run-l23-v6/`。保留旧版 `rsi/run-pod-v5/`、`rsi/run-reuse-v4/`、`rsi/run-l23-v3/`、`rsi/run-l23-v2/`、`rsi/run-l23/` 和 `rsi/run/` 的候选和回执，不要复制旧 state.json 或沿用旧任务。若旧控制器仍在运行，先通过旧工作树或显式 `python3 rsi/loop.py stop --state rsi/run-l23` 请求停止，状态目录按实际旧任务选择，等待已发起的作业退出再使用同一张卡。新任务中断后一直使用新目录与固定提交续跑。独立工作树可避免正在运行的控制器读到更新中的脚本。
+本版新起点是 L2→L3，默认目录为 `rsi/run-l23-v7/`。保留旧版 `rsi/run-l23-v6/`、`rsi/run-pod-v5/`、`rsi/run-reuse-v4/`、`rsi/run-l23-v3/`、`rsi/run-l23-v2/`、`rsi/run-l23/` 和 `rsi/run/` 的候选和回执，不要复制旧 state.json 或沿用旧任务。若旧控制器仍在运行，先通过旧工作树或显式 `python3 rsi/loop.py stop --state rsi/run-l23` 请求停止，状态目录按实际旧任务选择，等待已发起的作业退出再使用同一张卡。新任务中断后一直使用新目录与固定提交续跑。独立工作树可避免正在运行的控制器读到更新中的脚本。
 
 ## 给本地 Agent 的入口
 
@@ -24,15 +24,15 @@ python3 rsi/loop.py start --ssh lab950 --repo /srv/test/Mega --env /srv/test/act
 python3 rsi/loop.py status
 ```
 
-`start` 在本地后台运行，保证电脑不休眠。受管终端会清理子进程时改用前台 `run` 并由本地进程管理工具托管。两者择一。只出现 PID 不能说明首轮成功。检查控制器进程、`rsi/run-l23-v6/controller.log` 和 `STATUS.json` 是否持续推进。默认运行目录为本地 `rsi/run-l23-v6/`，可用 `--state` 指定其他私有目录，在所有命令中保持一致。默认时长 6 小时、总轮次 24，示例的 8 小时和 50 轮只是一批实验预算。每次模型调用默认最多 900 秒，可用 `--turn-seconds` 调整。模型沿用 CLI 配置，也可显式传 `--model` 和 `--claude`。
+`start` 在本地后台运行，保证电脑不休眠。受管终端会清理子进程时改用前台 `run` 并由本地进程管理工具托管。两者择一。只出现 PID 不能说明首轮成功。检查控制器进程、`rsi/run-l23-v7/controller.log` 和 `STATUS.json` 是否持续推进。默认运行目录为本地 `rsi/run-l23-v7/`，可用 `--state` 指定其他私有目录，在所有命令中保持一致。默认时长 6 小时、总轮次 24，示例的 8 小时和 50 轮只是一批实验预算。每次模型调用默认最多 900 秒，可用 `--turn-seconds` 调整。模型沿用 CLI 配置，也可显式传 `--model` 和 `--claude`。
 
 默认带卡任务会校验[上游锁文件](upstream.lock.json)。同步后请在有 PyTorch 的机器执行 `python3 rsi/upstream_check.py`。首次执行请按[算子复用与上板说明](../docs/UPSTREAM_REUSE.md)完成两种缓存布局回归。参考来自同一 Git 提交，已同步且 audit 合格可复用缓存。规划会话收到关卡索引，另外三个角色分别在独立工作区读取对应源码和测试。开发测试的出处与复核依据都会保留。
 
 如果需要额外参考，可准备独立目录并给 doctor、start 和后续恢复命令加 `--references <本地目录>`。优先选取 [TPOT41 的全层设备函数](../docs/WORK_PLAN.md)、pypto-lib 的模型配置、HC/Engram 与层组实现，以及实际部署版本 vLLM-Ascend 的模型、量化和 Attention 代码。在目录内用 Markdown 注明版本与生效条件。仅收录允许模型阅读的 UTF-8 源码或 Markdown，排除隐藏文件、符号链接和整仓，最多 300 个文件、8 MiB。资料随各会话工作区提供，不作为候选上传到服务器。内容摘要随任务冻结。
 
-## v6 自动编译与回执
+## v7 自动编译与回执
 
-带卡默认任务从锁定源码生成 [设备适配目录](../docs/DEVICE_REUSE.md)，doctor 打印其摘要。第一次 start 或 run 在远端隔离目录依次检查 7 个探针翻译单元，合编 target40.so，通过后用分配的卡执行单次和重复调用诊断。主机可选 `python3 rsi/device.py --host-check`。设备预检期间 round 可以保持在 0。检查 STATUS.json 中的 BUILDING_DEVICE_STAGES、preflight、device_sha，并逐个看 preflight.json 中的 builds、packages 和 detail。对当前版本还要核对[跨层检查](../docs/L23_DEVICE.md)的 cross_layer 两项，依次运行 KV 和 Attention，失败则记录首个异常。EDGE_PASS 只代表本轮预检的诊断通过，独立探针仍可能有编译错误。另查 pod_a4_probe 和 packages 中原始头的哈希比较。[独立八卡差分](../docs/POD_A4W4.md)仅在预约整机运行，单卡预检不启动集合通信。纯编译或数值失败交给子会话修复，超时及设备异常遵循下方恢复流程。preflight.json 针对初始提交，修复效果以当前候选的 evidence.json 为准。
+带卡默认任务从锁定源码生成 [设备适配目录](../docs/DEVICE_REUSE.md)，doctor 打印其摘要。第一次 start 或 run 在远端隔离目录依次检查 8 个探针翻译单元，编译 target40.so、pod_ep8.so 和 chain_ep8.so，通过后用分配的卡执行单次和重复调用诊断。主机可选 `python3 rsi/device.py --host-check`。设备预检期间 round 可以保持在 0。检查 STATUS.json 中的 BUILDING_DEVICE_STAGES、preflight、device_sha，并逐个看 preflight.json 中的 builds、packages 和 detail。对当前版本还要核对[跨层检查](../docs/L23_DEVICE.md)的 cross_layer 三项，依次运行 KV、Attention 和 [v7 双路径对照](../docs/V7.md)，失败则记录首个异常。EDGE_PASS 只代表本轮预检的诊断通过，独立探针仍可能有编译错误。develop 从 l2_l3_attn 起复测 v7 的八例，保留原始读回验证。另查 select_probe、chain_ep8、pod_a4_probe 和 packages 中原始头的哈希比较。[独立八卡差分](../docs/POD_A4W4.md)仅在预约整机运行，单卡预检不启动集合通信。纯编译或数值失败交给子会话修复，超时及设备异常遵循下方恢复流程。preflight.json 针对初始提交，修复效果以当前候选的 evidence.json 为准。
 
 每轮从控制器重建同版设备目录，开发者对 build/reuse 或 upstream/ 的本地修改不会送入构建。可修改 csrc/target40/ 内适配器。独立检查器从 l2_l3_attn 起复测 B64 重入，并继续全前缀数值回归。任务表的 reuse 累积指定直接复用目标，device-reuse.json 记录静态调用位置和改写依据。物理调度必须提交 mega/target40/mpmd.json。静态记录仍需独立测试和复核确认实际执行。每卡 W4A8 对照和单次运行记录不能通过目标 W4A4 服务验收。
 

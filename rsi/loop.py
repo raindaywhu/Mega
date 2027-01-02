@@ -346,7 +346,7 @@ def evaluate(a, m, gate, files, seed, parent):
             sha=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
             checks=campaign.regression_names(m, gate),
             fresh_seed=(seed + 1 + secrets.randbelow(2**30 - 1)) % (2**30),
-            timeout=610 + 150 * len(campaign.regression_names(m, gate)),
+            timeout=790 + 150 * len(campaign.regression_names(m, gate)),
             layer_checks={g["name"]: g["layers"] for g in m["gates"] if "layers" in g},
             cross_layer=(HERE / "l2_l3.py").read_text(encoding="utf-8"),
             numerics=(HERE / "numerics.py").read_text(encoding="utf-8"),
@@ -630,7 +630,7 @@ def run(a, m):
                     s["pending"] = {"gate": "preflight", "sha": s["device_sha"], "round": s["round"]}
                     save("BUILDING_DEVICE_STAGES")
                     report = remote(
-                        a, m, "preflight", a.device, timeout=240 * (len(stages.PROBES) + 2) + 400
+                        a, m, "preflight", a.device, timeout=240 * (len(stages.PROBES) + 3) + 840
                     )
                     write(path, report)
                     s["pending"] = None
@@ -684,7 +684,7 @@ def run(a, m):
                 ctx += (
                     "\n先读 device-preflight.json。首轮状态 "
                     + s["preflight"]
-                    + "。先修本关合编错误，再做数值。读 docs/L23_DEVICE.md。预检不晋级，保留两个单启动入口，独立测试加强输入与负控。"
+                    + "。先修本关合编错误，再做数值。读 docs/V7.md 和 docs/L23_DEVICE.md。预检不晋级，保留 v6 和 v7。单卡仅编译八卡候选，禁止单卡进入 EP。独立测试加强输入与负控。"
                 )
             save("PLANNING")
             index = base.get("upstream/INDEX.md", "")
@@ -923,7 +923,7 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run-l23-v6")
+    parser.add_argument("--state", type=Path, default=HERE / "run-l23-v7")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
     parser.add_argument(
         "--upstream", type=Path, default=upstream.DEFAULT, help="verified upstream.py sync cache"

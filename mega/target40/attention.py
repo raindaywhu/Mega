@@ -58,6 +58,8 @@ class AttentionPair(KVPair):
             ]
 
     def launch(self):
+        if self.data["logits"].numel() != B * self.stride:
+            raise ValueError("materialized scores required for attention diagnostics")
         if not self.ready or self.on_cpu:
             raise RuntimeError("configure the NPU attention pair before launch")
         if self.addresses != tuple(x.data_ptr() for x in self.data.values()) or self.zaddr != tuple(
@@ -71,3 +73,52 @@ class AttentionPair(KVPair):
         if rc:
             raise RuntimeError(f"mega_attention_pair failed {rc}")
         return {**{k: self.data[k] for k in TAPS}, "attn2": self.z["out"][0], "attn3": self.z["out"][1]}
+
+
+class AttentionV7(AttentionPair):
+    """Lean control (full logits) or online Top512. No synthetic consumer taps."""
+
+    def __init__(self, *, online=True, reserve_scores=False, **kwargs):
+        super().__init__(_compact=online and not reserve_scores, **kwargs)
+        self.online = online
+        self.partial = torch.empty(192, 520, device=self.device, dtype=torch.int64) if online else None
+        if not self.on_cpu:
+            self.lib.mega_attention_v7.argtypes = [
+                *self.lib.mega_attention_pair.argtypes[:-1],
+                ct.c_void_p,
+                ct.c_uint,
+                ct.c_void_p,
+            ]
+
+    def launch(self):
+        if not self.ready or self.on_cpu:
+            raise RuntimeError("configure B64 NPU decode metadata first")
+        if self.addresses != tuple(x.data_ptr() for x in self.data.values()) or self.zaddr != tuple(
+            x.data_ptr() for x in self.z.values()
+        ):
+            raise ValueError("pointer table changed")
+        if not self.online and self.data["logits"].numel() != B * self.stride:
+            raise ValueError("full-score ablation requires reserve_scores=True")
+        partial = self.partial
+        if self.online and (
+            partial is None
+            or partial.device != self.device
+            or not partial.is_contiguous()
+            or partial.nbytes != 798720
+        ):
+            raise ValueError("invalid online scratch")
+        stream = torch.npu.current_stream(self.device).npu_stream
+        rc = self.lib.mega_attention_v7(
+            self.host,
+            len(self.host),
+            self.mirror.data_ptr(),
+            *self.args,
+            self.zt,
+            len(self.zt),
+            partial.data_ptr() if self.online else None,
+            partial.nbytes if self.online else 0,
+            stream,
+        )
+        if rc:
+            raise RuntimeError(f"mega_attention_v7 failed {rc}")
+        return {"topk2": self.data["topk2"], "attn2": self.z["out"][0], "attn3": self.z["out"][1]}

@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from mega.quant import unpack_rows
-from mega.target40.attention import AttentionPair
+from mega.target40.attention import AttentionPair, AttentionV7
 from mega.target40.kv import B, KVPair
 
 kv = runpy.run_path(str(Path(__file__).with_name("reference_kv.py")))
@@ -152,11 +152,28 @@ def host_math(pair):
         k = torch.nn.functional.rms_norm(k, (512,), z["kw"][layer].float(), eps=1.0e-6)
         pair.data["window"][layer] = kv["rotate"](k, z["rotation"])
     c2 = z["c2_x"].float() @ z["c2_weight"].float().T
-    fn = pair.lib.host_prepare
-    fn.argtypes = [ct.POINTER(ct.c_uint64), *([ct.c_void_p] * 4)]
-    fn.restype = None
-    fn(pair.host, c2.data_ptr(), z["q_out"].data_ptr(), z["rotation"].data_ptr(), z["pos"].data_ptr())
-    taps = KVPair.launch(pair)
+    if isinstance(pair, AttentionV7):
+        fn = pair.lib.host_v7
+        fn.argtypes = [ct.POINTER(ct.c_uint64), *([ct.c_uint] * 5), *([ct.c_void_p] * 6)]
+        fn.restype = None
+        scores = torch.empty_like(pair.data["logits"])
+        fn(
+            pair.host,
+            *pair.args,
+            c2.data_ptr(),
+            z["q_out"].data_ptr(),
+            z["rotation"].data_ptr(),
+            z["pos"].data_ptr(),
+            pair.partial.data_ptr() if pair.online else None,
+            scores.data_ptr(),
+        )
+        taps = {"topk2": pair.data["topk2"]}
+    else:
+        fn = pair.lib.host_prepare
+        fn.argtypes = [ct.POINTER(ct.c_uint64), *([ct.c_void_p] * 4)]
+        fn.restype = None
+        fn(pair.host, c2.data_ptr(), z["q_out"].data_ptr(), z["rotation"].data_ptr(), z["pos"].data_ptr())
+        taps = KVPair.launch(pair)
     for layer in range(2):
         values = bank(pair.data, layer)
         values = torch.cat((values, torch.zeros(B, 1, 512)), dim=1)
@@ -185,7 +202,7 @@ def host_math(pair):
     return taps
 
 
-def trials(pair, seed):
+def trials(pair, seed, *, prepare_only=False):
     setup = init(pair, seed)
     d = kv["sample"](pair, seed)
     # The 32 extra Q-B heads share Q-A. Rotate then encode with the
@@ -218,7 +235,8 @@ def trials(pair, seed):
         expected, extra = reference(d, setup)
         pair.configure(d["length"], d["append"], d["pages"], d["swa_idx"])
         for key in ("proj", "q", "qsf", "weight"):
-            extra[key] = d[key]
+            if key != "proj" or not isinstance(pair, AttentionV7):
+                extra[key] = d[key]
             pair.data[key].fill_(float("nan") if d[key].is_floating_point() else 0x55)
         pair.z["projected"].fill_(float("nan"))
         pair.z["q_out"].fill_(float("nan"))
@@ -227,12 +245,21 @@ def trials(pair, seed):
         kv["poison"](pair)
         pair.data["window"].fill_(float("nan"))
         pair.z["out"].fill_(float("nan"))
+        if prepare_only:
+            yield name, extra, expected
+            continue
         taps = host_math(pair) if pair.on_cpu else pair.launch()
         if not pair.on_cpu:
             torch.npu.synchronize()
         for key, value in extra.items():
             if not torch.equal(pair.data[key].cpu(), value):
                 raise AssertionError(f"{name}: wrong {key} after attention")
+        if isinstance(pair, AttentionV7):
+            if not torch.isnan(pair.data["proj"].cpu()).all():
+                raise AssertionError("unexpected projection copy")
+            if pair.online and not torch.isnan(pair.data["logits"].cpu()).all():
+                raise AssertionError("online path wrote full scores")
+            expected = {key: expected[key] for key in ("topk2", "attn2", "attn3")}
         yield name, taps, expected
 
 

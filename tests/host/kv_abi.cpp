@@ -11,7 +11,7 @@ namespace AscendC { void InitSocState() {} }
 int asc_get_block_idx() {return 0;}
 int asc_get_sub_block_id() {return 0;}
 struct dim3 {int x,y,z;};
-int calls[12], total;
+int calls[20], total, joins;
 template<auto VF, class... Args> void asc_vf_call(dim3 grid, Args...) {
     assert(grid.x==256);
     using namespace mega::v41;
@@ -23,7 +23,7 @@ template<auto VF, class... Args> void asc_vf_call(dim3 grid, Args...) {
 }
 namespace mega::v41 {
 using QKV=deep_gemm::experimental::QKVLoRAArgs;
-void join_grid() {}
+void join_grid() { ++joins; }
 void c2_b64(const C2Args& a) {
     assert(a.x.stride_outer==5120 && a.weight.stride_outer==5120 && a.projection.stride_outer==1056);
     calls[total++]=8;
@@ -37,6 +37,6 @@ int layer=0;
 void qkv_index_b64(const QKV& a) { q[layer]=a; calls[total++]=10; }
 void qkv_b64(const QKV& a) { q[layer]=a; calls[total++]=1; }
 void flash_wo_b64(Flash::Params in, Flash::AuxParams, Wo wo) {
-    p[layer]=in; w[layer++]=wo; calls[total++]=5;
+    joins+=2; p[layer]=in; w[layer++]=wo; calls[total++]=5;
 }
 }

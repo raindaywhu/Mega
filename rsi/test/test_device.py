@@ -138,14 +138,14 @@ def test_locked_extraction_and_layout(package, tmp_path):
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["pins"] == upstream.PINS
     assert (
-        sum(i["adapted"] for i in manifest["entries"].values() if not i["source"].startswith("pod/")) == 10
+        sum(i["adapted"] for i in manifest["entries"].values() if not i["source"].startswith("pod/")) == 11
     )
     for path, entry in manifest["entries"].items():
         text = (out / path).read_text()
         assert entry["original"] == upstream.HASHES[entry["source"]]
         assert upstream.digest(text) == entry["output"]
         assert "__global__" not in text and "<<<" not in text
-    assert len(list(out.glob("*_probe.asc"))) == 7
+    assert len(list(out.glob("*_probe.asc"))) == 8
     (out / "manifest.json").write_text("{}")
     with pytest.raises(ValueError, match="stale"):
         device.stage(package, out, False)
@@ -237,6 +237,15 @@ using float8_e4m3_t=uint8_t;
             .replace(f'#include "{inc}.hpp"', "")
             .replace("<<<32,0,stream>>>", "")
         )
+    code += (ROOT / "tests/host/chain_abi.cpp").read_text()
+    for entry in ("v7", "chain"):
+        src = (folder / f"{entry}_entry.hpp").read_text()
+        assert src.count("<<<") == 1
+        code += (
+            src.replace('#include "hc.hpp"', "")
+            .replace('#include "ep8_w4a4.hpp"', "")
+            .replace("<<<32,0,stream>>>", "")
+        )
     code += r"""
 int main() {
     using namespace mega::v41;
@@ -251,11 +260,11 @@ int main() {
     for(int id : {0,1,2,3,4,5,6,7,14,15,20,21,22,23,26}) z[id]=backing[row++];
     t[kv::SWA_IDX]=backing[row++];
     assert(mega_kv_pair(t,28,mirror,10,18560,4416,67840,768,1e-6,nullptr)==0);
-    assert(total==5);
+    assert(total==5); joins=0;
     total=0;
     assert(mega_attention_pair(t,28,mirror,10,18560,4416,67840,768,z,30,nullptr)==0);
     int expected[]={10,8,9,2,3,4,5,1,6,7,5};
-    assert(total==11 && layer==2);
+    assert(total==11 && layer==2 && joins==13);
     for(int i=0;i<total;i++) assert(calls[i]==expected[i]);
     for(int l=0;l<2;l++) {
         assert(q[l].q==z[11] && p[l].q==q[l].q && q[l].cache==t[kv::SWA]);
@@ -268,6 +277,26 @@ int main() {
         assert(q[l].wb==static_cast<uint8_t*>(z[4])+l*36864*1280);
         assert(p[l].stride_q_b==(l ? 32768 : 36864));
     }
+    alignas(32) static uint64_t partial[kv::online::Bytes/8];
+    assert(mega_attention_v7(t,28,mirror,10,18560,4416,67840,768,z,30,partial,0,nullptr)!=0);
+    for(int online=0; online<=1; ++online) {
+        total=layer=joins=0;
+        assert(mega_attention_v7(t,28,mirror,10,18560,4416,67840,768,z,30,online?partial:nullptr,
+                                 online*kv::online::Bytes,nullptr)==0);
+        assert(layer==2 && joins==10 && total==8+online);
+    }
+    for(unsigned i=0;i<ChainCount;i++) initial[i]=0x100000ull+i*0x20000000ull;
+    assert(mega_chain_validate(initial,ChainCount,3)==0);
+    assert(mega_chain_validate(initial,ChainCount,8)!=0);
+    assert(mega_chain_validate(initial,ChainCount-1,3)!=0);
+    auto root=initial[39]; initial[39]=initial[4];
+    assert(mega_chain_validate(initial,ChainCount,3)!=0);
+    initial[39]=root;
+    total=layer=joins=0;
+    assert(mega_chain_ep8(t,28,mirror,10,18560,4416,67840,768,z,30,partial,kv::online::Bytes,
+                           initial,ChainCount,3,nullptr)==0);
+    assert(layer==2 && joins==18 && projections==2);
+    assert(in3==uintptr_t(q[1].x) && sf3==uintptr_t(q[1].x_sf));
     assert(mega_attention_pair(t,27,mirror,10,18560,4416,67840,768,z,30,nullptr)!=0);
     assert(mega_attention_pair(t,28,mirror,10,18560,4416,67840,512,z,30,nullptr)!=0);
 }

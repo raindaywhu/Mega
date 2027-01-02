@@ -2,13 +2,13 @@
 
 目标是 DeepSeek V4.1-Flash、950DT、每卡 B64、DP8/TP1/EP8。每个 rank 在一次混合启动中执行 L0–39 的真实 Attention、专家和通信。最终优化指标为满足质量及 TTFT、TPOT P95 约束时的有效提交输出 token/s/卡。
 
-[v6 跨层入口](L23_DEVICE.md)已将 QKV、C2、索引、FlashMLA 与 Wo 接入同一次设备启动的源码。下文保留分阶段排障方法。FlashMLA→Wo 有单启动诊断入口，输入为已经选好的两路 KV。[POD 原生 W4A4](POD_A4W4.md)提供独立 EP8 诊断和可内联的设备函数。其余适配器供下一阶段接入。尚未完成 40 层或确认毕昇编译、950DT 数值与性能。诊断的第二遍用于检测重入，不能记为完成两层计算。
+[v7](V7.md)已接双层链，EP8 需要单独验证。[v6 跨层入口](L23_DEVICE.md)已将 QKV、C2、索引、FlashMLA 与 Wo 接入同一次设备启动的源码。下文保留分阶段排障方法。FlashMLA→Wo 有单启动诊断入口，输入为已经选好的两路 KV。[POD 原生 W4A4](POD_A4W4.md)提供独立 EP8 诊断和可内联的设备函数。其余适配器供下一阶段接入。尚未完成 40 层或确认毕昇编译、950DT 数值与性能。诊断的第二遍用于检测重入，不能记为完成两层计算。
 
 ## 在哪里改
 
 | 路径 | 已交付的代码 | 上板先确认什么 |
 |---|---|---|
-| [rsi/device.py](../rsi/device.py) | 对照锁文件生成 10 个 DeepGEMM 主仓入口、2 个 POD 入口、FlashMLA 设备正文、vLLM 的 3 个 KV 头、布局测试和 7 个编译探针 | 核对 manifest.json 中每个原文件、改动标志、前后 SHA-256。确认 wheel、CANN、驱动与部署命中路径 |
+| [rsi/device.py](../rsi/device.py) | 对照锁文件生成 10 个 DeepGEMM 主仓入口、2 个 POD 入口、FlashMLA 设备正文、vLLM 的 3 个 KV 头、DeepSelect BF16 正文、布局测试和 8 个编译探针 | 核对 manifest.json 中每个原文件、改动标志、前后 SHA-256。确认 wheel、CANN、驱动与部署命中路径 |
 | [target40.asc](../csrc/target40.asc) | 重入诊断入口构造两套页参数和 FastDivMod，支持一次或两次设备内调用 | 32 组 1C2V，所有核参与，无分组提前退出，保留诊断 ABI |
 | [flash_wo.hpp](../csrc/target40/flash_wo.hpp) | 调用 FlashMLA Decode，消费初始化时预置的 EMPTY 事件，等待所有输出和 scale，再直接传给 DeepGEMM Wo | 重点核查每个等待是否有对应的到达、MTE3 可见性、跨阶段重复使用 flag，随后测转置和屏障尾部 |
 | [projections.hpp](../csrc/target40/projections.hpp) | 为 QKV 传入显式参数，保留双投影、归一化、量化和 SWA 写入 | Q-A RMS 乘 2、权重是否吸收该倍数、Indexer 的 BF16 或 FP8 输入选择 |
@@ -39,7 +39,7 @@ bash scripts/build.sh target40
 TASK_QUEUE_ENABLE=0 python3 -m mega.check_reuse --device "$DEVICE"
 ```
 
-手动运行只编译单入口。默认带卡 RSI 会先编译 qkv_wo、flash、score、kv、hc_gate、ep8_control、pod_a4 七个探针，再构建 target40.so。kv 探针仅检查两个 VF 头是否能一起解析。其他探针检查指定模板，不代表所有量化及分桶组合可用。使用 C++20、dav-3510、禁用 fast-math 并生成资源报告，原 R28 的主机及设备构建仍走原参数。若编译异常先对照 preflight.json 中的实际命令和单项日志，再改相应适配器。独立探针均通过、合编失败时重点查同名符号、参数大小、CANN 头冲突、UB/栈以及指令体积。
+手动运行只编译单入口。默认带卡 RSI 会先编译 qkv_wo、flash、score、kv、hc_gate、ep8_control、pod_a4、select 八个探针，再构建 target40.so、pod_ep8.so 和 chain_ep8.so。kv 探针仅检查两个 VF 头是否能一起解析。其他探针检查指定模板，不代表所有量化及分桶组合可用。使用 C++20、dav-3510、禁用 fast-math 并生成资源报告，原 R28 的主机及设备构建仍走原参数。若编译异常先对照 preflight.json 中的实际命令和单项日志，再改相应适配器。独立探针均通过、合编失败时重点查同名符号、参数大小、CANN 头冲突、UB/栈以及指令体积。
 
 ### 单入口的正确性边界
 

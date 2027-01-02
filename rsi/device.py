@@ -115,6 +115,72 @@ def explicit_stages(src, names):
     return "// Local stage experiment. Modified from DeepGEMM-Ascend " + PINS["deepgemm"] + ".\n" + src
 
 
+def online_mqa(src):
+    """Only specialize paged FP4 decode. Preserve scheduler, SF and score credits."""
+    src = once(
+        src,
+        "#include <deep_gemm/ascend.hpp>",
+        '#include <deep_gemm/ascend.hpp>\n#include "target40/kv_core.hpp"',
+    )
+    src = once(src, "    typename MakeScheduler\n>", "    typename MakeScheduler, bool kOnline = false\n>")
+    src = once(
+        src,
+        "    bool kUseAscendKVLayout\n>\n__aicore__ inline void paged_mqa_logits_impl_stage",
+        "    bool kUseAscendKVLayout, bool kOnline = false\n>\n__aicore__ inline void paged_mqa_logits_impl_stage",
+    )
+    src = once(
+        src,
+        "kPageSize, kUseAscendKVLayout, decltype(make_scheduler)>",
+        "kPageSize, kUseAscendKVLayout, decltype(make_scheduler), kOnline>",
+    )
+    init = """        constexpr uint32_t tail = aligned(ub_sf_kv.offset(kNumSFUBStages), 256u);
+        static_assert(!kOnline || (kIsPaged && kIsFP4 && SPLIT_KV==512 && kNumHeads==32 && kNumScoreStages==3
+                      && tail + ::mega::v41::kv::online::Scratch <= kUBBudgetBytes));
+        auto winners = reinterpret_cast<::mega::v41::kv::online::Local>(tail);
+        auto partials = reinterpret_cast<::mega::v41::kv::online::Buffer>(logits.addr);
+        uint32_t current = ~0u;
+        const auto publish = [&]() __aicore__ {
+            if constexpr (kOnline) {
+                if (current != ~0u) {
+                    asc_vf_call<::mega::v41::kv::online::flush>(
+                        dim3(256,1,1), winners, partials, current, uint32_t(block_idx), sub_id);
+                    asc_sync_pipe(PIPE_ALL);
+                }
+            }
+        };
+"""
+    marker = "        auto scratch = ub_logits_head.ptr();"
+    src = once(src, marker, init + marker)
+    marker = "            auto pending_logits = ub_logits[pending_batch_idx * kNumScoreStages].ptr();"
+    src = once(src, marker, "            if constexpr (kOnline) return;\n" + marker)
+    marker = "            // Defer this batch's output until the next batch or exit."
+    src = once(
+        src,
+        marker,
+        """            if constexpr (kOnline) {
+                // One query per request. Reversed pairs are already repaired.
+                asc_sync_pipe(PIPE_ALL);
+                for (uint32_t i=0; i<num_score_tiles; ++i) {
+                    const auto d = tile_desc[i];
+                    const bool fresh = current != d.q_idx;
+                    if (fresh) publish();
+                    current = d.q_idx;
+                    const auto row = ub_logits[logits_batch_idx*kNumScoreStages+i].ptr();
+                    asc_vf_call<::mega::v41::kv::online::feed>(dim3(256,1,1), winners,
+                        reinterpret_cast<__ubuf__ const uint16_t*>(row), d.kv_idx, d.actual_kv, fresh);
+                    asc_sync_pipe(PIPE_ALL);
+                }
+                logits_batch_idx ^= 1;
+                num_score_tiles = 0;
+                return;
+            }
+"""
+        + marker,
+    )
+    marker = "        // Flush local logits before joining the other AIV."
+    return once(src, marker, "        publish();\n" + marker)
+
+
 def flash_stage(src):
     # The body already is a device function. Remove its adjacent host launch
     # and standalone entry. Keep param, aux and per-stage flag semantics intact.
@@ -170,7 +236,8 @@ def generate(bank):
             if name in SPECS:
                 return dg_stage(text, *SPECS[name])
             if name in EXTRA:
-                return explicit_stages(text, EXTRA[name])
+                stage = explicit_stages(text, EXTRA[name])
+                return online_mqa(stage) if name == "mqa_logits.hpp" else stage
             return text
 
         text = add("include/deep_gemm/" + name, "deepgemm/" + DG_ROOT + name, convert)
@@ -200,6 +267,27 @@ def generate(bank):
     ]
     for path in flash:
         add("flash/" + path, "flashmla/" + path, flash_stage if path.endswith("/kernel_body.h") else None)
+
+    def select_stage(text):
+        # Keep the upstream device body, drop both dispatch layers.
+        marker = "// Per-row dispatch, __global__ wrapper and host-side launch"
+        if text.count(marker) != 1 or text.count("void topk_select_kernel(") != 1:
+            raise ValueError("unrecognized DeepSelect launcher")
+        return (
+            "// Adapted from DeepSelect "
+            + PINS["deepselect"]
+            + "\n"
+            + text.split(marker)[0]
+            + "} // namespace topk_select_ascend\n"
+        )
+
+    add("include/deepselect/structs.h", "deepselect/csrc/structs.h")
+    for name in ("config.h", "kernel.h", "kernel_body.h"):
+        add(
+            "include/deepselect/" + name,
+            "deepselect/csrc/ascend_kernels/bf16/" + name,
+            select_stage if name == "kernel_body.h" else None,
+        )
     for name in sorted(PINS):
         add(f"licenses/{name}/LICENSE", f"{name}/LICENSE")
     manifest["pod_headers"] = {
@@ -302,6 +390,19 @@ __global__ __mix__(1,2) void mega_flash_compile_probe(F::Params p, F::AuxParams 
 
 
 PROBES = {
+    "select_probe.asc": r"""
+#include "target40/deepselect.hpp"
+__global__ __mix__(1,2) void select_control(__gm__ bfloat16_t* x,__gm__ uint32_t* n,
+                                           __gm__ int32_t* y,unsigned stride) {
+    AscendC::InitSocState();
+    if ASC_IS_AIV { mega::v41::deepselect_b64(x,n,y,stride); }
+}
+extern "C" int mega_select_b64(bfloat16_t* x,uint32_t* n,int32_t* y,unsigned stride,aclrtStream stream) {
+    if (!x || !n || !y || stride<512 || stride>524288 || stride%16) return -1;
+    select_control<<<32,0,stream>>>(x,n,y,stride);
+    return static_cast<int>(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL));
+}
+""",
     "qkv_wo_probe.asc": QKV,
     "flash_probe.asc": FLASH,
     "score_probe.asc": r"""
@@ -484,10 +585,12 @@ def main():
     parser.add_argument("--host-check", action="store_true")
     parser.add_argument("--build", action="store_true", help="compile the target40 library with Bisheng")
     parser.add_argument("--build-pod", action="store_true", help="compile the standalone EP8 diagnostic")
+    parser.add_argument("--build-chain", action="store_true", help="compile optional two-layer EP8 entry")
+    parser.add_argument("--build-select", action="store_true", help="compile pinned DeepSelect control")
     args = parser.parse_args()
     pkg = package(upstream.read_bundle(args.upstream))
     stage(pkg, args.out, args.host_check)
-    if args.build or args.build_pod:
+    if args.build or args.build_pod or args.build_chain or args.build_select:
         if __package__:
             from . import remote
         else:
@@ -495,10 +598,16 @@ def main():
         root = os.getenv("ASCEND_HOME_PATH") or os.getenv("ASCEND_TOOLKIT_HOME")
         if not root or args.out.resolve() != upstream.HERE.parent / ROOT:
             parser.error("--build needs CANN and the default output path")
-        for enabled, name in ((args.build, "target40"), (args.build_pod, "pod_ep8")):
+        for enabled, name in (
+            (args.build, "target40"),
+            (args.build_pod, "pod_ep8"),
+            (args.build_chain, "chain_ep8"),
+            (args.build_select, "select_probe"),
+        ):
             if enabled:
                 tmp = f"build/{name}.tmp.so"
-                command = remote.build_args(Path(root), f"csrc/{name}.asc", tmp, reuse=True)
+                source = f"build/reuse/{name}.asc" if name == "select_probe" else f"csrc/{name}.asc"
+                command = remote.build_args(Path(root), source, tmp, reuse=True)
                 sp.run(command, cwd=upstream.HERE.parent, check=True)
                 os.replace(upstream.HERE.parent / tmp, upstream.HERE.parent / f"build/{name}.so")
     print("Device tree", args.out, pkg["sha"], "No device execution.")

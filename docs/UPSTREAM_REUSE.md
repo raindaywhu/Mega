@@ -9,6 +9,7 @@
 | [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend/tree/51133d998eea2dbfb16d14cadbcc75c7df652dd5) | 51133d998eea | 从模型调用条件追到缓存、算子实现、量化方法与 UT/E2E |
 | [DeepGEMM-Ascend](https://github.com/deepseek-ai/DeepGEMM-Ascend/tree/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7) | fd5d22d85e17 | API 约束、JIT 选型、设备函数、layout、scheduler、SIMD、通信与正确性测试 |
 | [POD develop/main](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/5b92e1354ea343784a65ec564bdd7ff173cd4ca8) | 5b92e1354ea3 | [原生路由 W4A4、共享 FP8、独立差分](POD_A4W4.md) |
+| [DeepSelect](https://github.com/deepseek-ai/DeepSelect/tree/e90f113014a2b8ad49082ecc4829c4511b1e9c13) | e90f113014a2 | Ascend BF16 长短行选择器原生对照，等分 ID 语义见 [v7](V7.md) |
 | [FlashMLA](https://github.com/deepseek-ai/FlashMLA/tree/98cea9223f942d0dac14e19a7151da860207d169) | 98cea9223f94 | Ascend Decode 设备正文、调用参数、FP8 和 FP4 KV 逐字节参考 |
 
 在本地 Mega 根目录执行。同步和控制器只用 Python 标准库及 Git。差分需要有 CPU BF16、float8_e4m3fn 的 PyTorch。没有本地 PyTorch 时可在隔离测试机的同版 Mega 中另行同步后执行。无需导入 vLLM、DeepGEMM 或 kernelkit。
@@ -22,10 +23,10 @@ python3 rsi/upstream_check.py
 已有上游 clone 时可把第一行换成以下命令，四项可以单独提供。读取固定提交的 Git 对象，工作区的未提交内容不参与。未提供的仓库从锁文件指定的地址临时浅抓取。若机器无公网，可只复制通过 audit 的 files.json 到目标机同名私有缓存，再做一次 audit。
 
 ```bash
-python3 rsi/upstream.py sync --vllm /src/vllm-ascend --deepgemm /src/DeepGEMM-Ascend --flashmla /src/FlashMLA --pod /src/DeepGEMM-Ascend-public
+python3 rsi/upstream.py sync --vllm /src/vllm-ascend --deepgemm /src/DeepGEMM-Ascend --flashmla /src/FlashMLA --pod /src/DeepGEMM-Ascend-public --deepselect /src/DeepSelect
 ```
 
-[锁文件](../rsi/upstream.lock.json)列出每个文件的 SHA-256。161 个不同文件中 35 个属于测试目录。缓存默认位于 rsi/run-upstream/files.json，受 Git 忽略。sync 准备参考和待转换的锁定源码，audit 和默认带卡任务会重新核对文件集合和哈希。需要其他路径时，sync、audit、差分、doctor、start 和恢复命令使用相同的 --upstream 目录。不要把它放进 --references。后者供部署补丁、TPOT41 和 PyPTO 等额外参考。
+[锁文件](../rsi/upstream.lock.json)列出每个文件的 SHA-256。168 个不同文件中 37 个属于测试目录。缓存默认位于 rsi/run-upstream/files.json，受 Git 忽略。sync 准备参考和待转换的锁定源码，audit 和默认带卡任务会重新核对文件集合和哈希。需要其他路径时，sync、audit、差分、doctor、start 和恢复命令使用相同的 --upstream 目录。不要把它放进 --references。后者供部署补丁、TPOT41 和 PyPTO 等额外参考。
 
 用 `python3 rsi/upstream.py heads` 对照各仓远端 HEAD，POD 使用 develop/main。若有新提交，先在独立工作树比较命中的调用条件、字节布局、依赖和原测试。审核变动的函数及执行范围，更新锁文件、差分适配与负例，重跑检查。新状态目录使用新锁，冻结中的实验继续使用原锁。部署版本另外记录 vLLM、CANN、torch_npu、驱动、第三方算子、权重与精度配置，不能以仓库 HEAD 代替实际命中路径。
 

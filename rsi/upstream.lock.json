@@ -16,6 +16,10 @@
       "url": "https://github.com/baimangmang3/DeepGEMM-Ascend-public.git",
       "commit": "5b92e1354ea343784a65ec564bdd7ff173cd4ca8",
       "ref": "refs/heads/develop/main"
+    },
+    "deepselect": {
+      "url": "https://github.com/deepseek-ai/DeepSelect.git",
+      "commit": "e90f113014a2b8ad49082ecc4829c4511b1e9c13"
     }
   },
   "groups": {
@@ -67,7 +71,14 @@
       "deepgemm/deep_gemm/include/deep_gemm/ascend/sync.hpp": "4076d98cd1f406950c3185cf6a6ce24647b449aa1ed687b0747458e533604c86",
       "deepgemm/deep_gemm/include/deep_gemm/simd/sparse_mqa_logits.hpp": "791498be2cc0fac97699ad0753ef5fd6370b434734507d3b64f95ff633b3f1d2",
       "deepgemm/deep_gemm/include/deep_gemm/scheduler/mqa_logits.hpp": "a68e3446d0c6b66aed6d794b0f068bc81c8e1e1351e3101bbc3aee7d0b83aedb",
-      "deepgemm/deep_gemm/include/deep_gemm/scheduler/paged_mqa_logits.hpp": "0a12cef1e8fde7aee4d97a6829105222ab6bee8096b97a7b2b82a1e1b18552f3"
+      "deepgemm/deep_gemm/include/deep_gemm/scheduler/paged_mqa_logits.hpp": "0a12cef1e8fde7aee4d97a6829105222ab6bee8096b97a7b2b82a1e1b18552f3",
+      "deepselect/LICENSE": "0cea1d13524d5fef8bf4e4ca656b48e5db4276a12b4993f84d24456d70d43ef4",
+      "deepselect/csrc/structs.h": "328725c1ea3b7dbb387f24cbf89bf0eccd43d9f9fefe0c01cecd7886f4c0a4ca",
+      "deepselect/tests/test.py": "2619f2c6fd2ce9bee2e8daa2b0867fb45d8b328034d441dab9e81d03a8140e2c",
+      "deepselect/tests/lib.py": "a66c80329ebba8efeab34f596c30638d35b84ba8de0717e1cbeef0dbc87c9b60",
+      "deepselect/csrc/ascend_kernels/bf16/config.h": "236ff868da7514d3c64443642c53caa7d314cf29b71f1486921cde27ae8ab8b2",
+      "deepselect/csrc/ascend_kernels/bf16/kernel.h": "abfa27f44ac310d3119aca2b9964031286e9c4136fcbbb0b466a25679e02de3c",
+      "deepselect/csrc/ascend_kernels/bf16/kernel_body.h": "cccf8b68b9ed152f4f6441e81f265ee7f3f0de4d840cfa75fd28142b201803e0"
     },
     "attention": {
       "vllm/vllm_ascend/models/deepseek_v41/input_projections.py": "6230ebd7404124134269c040291109eb777b4c83a78734cf3420b4ff6286f8c7",

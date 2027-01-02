@@ -103,6 +103,9 @@ def test_production_plan_and_reuse():
     assert {k: v["physical_units"] for k, v in mpmd.verify(plan).items()} == {
         "mega_kv_pair": 96,
         "mega_attention_pair": 96,
+        "mega_attention_v7_lean": 96,
+        "mega_attention_v7_online": 96,
+        "mega_chain_ep8": 96,
     }
     stages = plan["entries"]["mega_attention_pair"]
     stages[-1]["reads"]["sf"] = "flash2"
@@ -188,3 +191,69 @@ def test_locked_paged_logits_and_compressor(lib):
 
     packed = quantize_rows(driver["kv"]["rotate"](pooled[:, 0], d["rope"]), 288)
     assert torch.equal(packed, d["long"][d["pages"][:, 0].long(), 63 * 288 : 64 * 288])
+
+
+def test_online_streams_reentry_and_long_ids(lib):
+    from mega.target40.kv import score_partition
+
+    pair = KVPair(pages=1, library=lib)
+    pair.lib.host_online.argtypes = [ct.POINTER(ct.c_uint64), ct.c_uint, ct.c_uint, ct.c_void_p]
+    d = pair.data
+    partial = torch.full((192, 520), -1, dtype=torch.int64)
+    gen = torch.Generator().manual_seed(411)
+    for lengths in (
+        [524288, 0, 1, 511, 512, 513, 65537, 4095] + [0] * 56,
+        [7501 + i * 87 for i in range(64)],
+        [513, 511, 512, 1, 0, 6143, 4096, 65537] * 8,
+        [1] * 5 + [0] * 59,
+        [0] * 64,
+    ):
+        d["length"].copy_(torch.tensor(lengths))
+        d["partition"].copy_(score_partition(d["length"]))
+        pages = max(1, (max(lengths) + 63) // 64)
+        d["pages"] = torch.randperm(64 * pages, dtype=torch.int32, generator=gen).reshape(64, pages)
+        stride = pages * 64
+        logits = torch.empty(64, stride, dtype=torch.bfloat16)
+        d["logits"] = logits
+        for b, n in enumerate(lengths):
+            if not n:
+                continue
+            row = logits[b, :n]
+            if b % 5 == 1:
+                row.zero_()
+                row[::2] = -0.0
+            elif b % 5 in (2, 3):
+                row.copy_(torch.arange(n) * (1 if b % 5 == 2 else -1))
+            else:
+                row.copy_(torch.randint(-37, 28, (n,), generator=gen))
+                row[-1] = 100
+        t = (ct.c_uint64 * len(d))(*(x.data_ptr() for x in d.values()))
+        pair.lib.host_online(t, pages, stride, partial.data_ptr())
+        for b, n in enumerate(lengths):
+            ids = logits[b, :n].argsort(descending=True, stable=True)[:512]
+            mapped = d["pages"][b, ids // 64] * 64 + ids % 64
+            assert torch.equal(d["topk2"][b, : len(ids)], ids)
+            assert torch.equal(d["mapped"][b, : len(ids)], mapped)
+            assert d["used"][b] == len(ids)
+            assert (d["mapped"][b, len(ids) :] == -1).all()
+            assert (d["topk2"][b, len(ids) :] == -1).all()
+        if not any(lengths):
+            assert not partial[:, 0].any()
+
+
+def test_v7_projection_and_attention_ab(lib):
+    compare = runpy.run_path(str(ROOT / "tests/target40/v7.py"))["compare"]
+    assert compare("cpu", library=lib)["cases"] == 8
+
+
+def test_v7_compact_owner_and_timing_fixture(lib):
+    from mega import bench_v7
+    from mega.target40.attention import AttentionV7
+
+    pair = AttentionV7(pages=8, library=lib)
+    bench_v7.prepare(pair, 804)
+    assert pair.ready and pair.data["logits"].nbytes == 32 and pair.partial.nbytes == 798720
+    with pytest.raises(ValueError, match="materialized scores"):
+        AttentionPair.launch(pair)
+    with pytest.raises(ValueError, match="materialized scores"):
+        KVPair.launch(pair)

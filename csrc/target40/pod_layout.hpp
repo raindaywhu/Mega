@@ -30,7 +30,7 @@ __aicore__ inline void bind_pod_b64(deep_gemm_pod::layout::mega_mhc::NormArgs& n
     const auto base = static_cast<uint64_t>(sym.base);
     n.shape_m = g.shape_m = 64;
     n.y_bf16 = {5120, bf16};
-    g.gm_a = {5120, bf16};
+    g.gm_a = {5120, bf16, 5120};
     n.y_fp8 = {5120, base + pod64.input.acts.data.offset};
     n.y_fp4 = {2560, base + pod64.x_A4.offset};
     // Strides in uint16 pairs, not bytes. Never alias these two scales.
