@@ -86,3 +86,92 @@ def test_full_file_set_does_not_claim_success(tmp_path):
         result = handoff.snapshot(run=tmp_path)
         assert result["check"] == "SNAPSHOT_ONLY"
         assert result["manual_ep8"]["rank_files"] == 8
+
+
+def test_device_codes_are_not_wait_sites(tmp_path):
+    save(tmp_path, feedback="first AIV ec341")
+    assert handoff.snapshot(state=tmp_path)["controller"]["device_signals"] == ["EC341"]
+    (tmp_path / "commit").write_text("a" * 40)
+    (tmp_path / "output.log").write_bytes(
+        b"AIV ec355 VEC_ERR_GM_ADDR_OVFL_T0\n507015\nmega_moe.hpp:388 mega_moe.hpp:412\n"
+    )
+    out = handoff.snapshot(run=tmp_path)
+    assert out["check"] == "REVIEW_DEVICE"
+    assert out["manual_ep8"]["device_signals"] == ["507015", "EC355", "VEC_ERR_GM_ADDR_OVFL_T0"]
+    assert "source_count_waits" not in out["manual_ep8"]
+    assert not handoff.signals(b"aec355b ec3410 0x507015ff 5070150")
+
+
+def test_locked_metadata_waits():
+    # Confirm the labels against the four printf sites in the pinned header, if present.
+    from rsi import upstream
+
+    if not (upstream.DEFAULT / "files.json").exists():
+        pytest.skip("optional pinned POD source check")
+    source = upstream.read_bundle(upstream.DEFAULT)["pod/deep_gemm/include/deep_gemm/comm/mega_moe.hpp"]
+    lines = source.splitlines()
+    for site, signal in {
+        241: "POD_PRIOR_RETIREMENT",
+        388: "POD_LOCAL_EPOCH",
+        412: "POD_SOURCE_COUNT",
+        503: "POD_METADATA_COUNT",
+    }.items():
+        assert "DG_SIMT_WAIT_UNTIL" in lines[site - 1]
+        template = lines[site].encode()
+        assert not handoff.signals(template)  # a compiler excerpt is not a device wait
+        assert handoff.signals(template.replace(b"%u", b"1")) == {signal}
+
+
+def test_rank_interleaving_and_incomplete_evidence(tmp_path, monkeypatch, capsys):
+    (tmp_path / "commit").write_text("a" * 40)
+    path = tmp_path / "output.log"
+    path.write_bytes(
+        b"[rank0]: MegaMoE source count timeout: core=1 expert=1 source=7\r\n"
+        b"[rank7]:MegaMoE source count timeout: core=12 expert=44 source=7\n"
+        b"private\n[rank0]:\nMegaMoE source count timeout: core=1 expert=1 source=7\n"
+        b"[rank2]: MegaMoE source count timeout: core=0 expert=1 source=6\n"
+        b"[rank9]: MegaMoE source count timeout: core=1 expert=1 source=0\n"
+        b"[rank3]: MegaMoE source count timeout: core=1 expert=1 source=2 mixed\n"
+        b"MegaMoE metadata count timeout: rank=3 core=1 packed_count=0xdeadbeef\n"
+        b"MegaMoE source count timeout: core=1 expert=\xff\n" + b"x" * 13000
+    )
+    monkeypatch.setattr(sys, "argv", ["handoff.py", "--run", str(tmp_path)])
+    handoff.main()
+    printed = capsys.readouterr()
+    assert not printed.err
+    assert all(
+        value not in printed.out for value in ("private", "deadbeef", "expert=", "rank0", str(tmp_path))
+    )
+    result = json.loads(printed.out)
+    assert result["check"] == "REVIEW_DEVICE"
+    report = result["manual_ep8"]
+    assert report["device_signals"] == ["POD_METADATA_COUNT", "POD_SOURCE_COUNT"]
+    assert report["source_count_waits"] == dict(
+        messages=7, unknown=5, remote=1, sender_bypasses_epoch=1, receiver_passed_epoch=1
+    )
+
+
+def test_all_ep8_wait_coordinates():
+    raw = b"".join(
+        f"[rank{d}]: MegaMoE source count timeout: core={e % 32} expert={e} source={s}\n".encode()
+        for d in range(8)
+        for s in range(8)
+        for e in range(48)
+    )
+    assert handoff.count_waits(raw) == dict(
+        messages=3072, unknown=0, remote=2688, sender_bypasses_epoch=256, receiver_passed_epoch=1408
+    )
+
+
+def test_recorded_build_pair(tmp_path):
+    (tmp_path / "commit").write_text("a" * 40)
+    first = b"b" * 64 + b"  build/backbone40.so\r\n"
+    second = b"c" * 64 + b"  build/pod_ep8.so\r\n"
+    log = tmp_path / "output.log"
+    log.write_bytes(b"private\n" + first + second + b"507015\n")
+    report = handoff.trial(tmp_path)
+    assert report["build_sha256_prefixes"] == dict(backbone40="b" * 12, pod_ep8="c" * 12)
+    assert report["commit"] == "a" * 12
+    for data in (b"", first, second + first, first + b"gap\n" + second, (first + second) * 2):
+        log.write_bytes(data)
+        assert handoff.trial(tmp_path)["build_sha256_prefixes"] is None

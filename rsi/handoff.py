@@ -8,10 +8,27 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __package__:
+    from .check_ep8_counts import classify
+else:
+    from check_ep8_counts import classify
+
+
+# The four waits can all end in the same trap. Attribute a wait only to its
+# own diagnostic, never to an error code, PC or adjacent rank's output.
+SOURCE_COUNT = rb"MegaMoE source count timeout:(?![ \t]*core=%)"
 # Return fixed labels only, never matches, state feedback, paths or arbitrary status text.
 SIGNALS = {
     "507014": rb"(?<![0-9a-f])507014(?![0-9a-f])",
     "507011": rb"(?<![0-9a-f])507011(?![0-9a-f])",
+    "507015": rb"(?<![0-9a-f])507015(?![0-9a-f])",
+    "EC341": rb"\bec341\b",
+    "EC355": rb"\bec355\b",
+    "VEC_ERR_GM_ADDR_OVFL_T0": rb"\bVEC_ERR_GM_ADDR_OVFL_T0\b",
+    "POD_PRIOR_RETIREMENT": rb"MegaMoE prior retirement timeout:(?![ \t]*rank=%)",
+    "POD_LOCAL_EPOCH": rb"MegaMoE local route initialization timeout:(?![ \t]*rank=%)",
+    "POD_SOURCE_COUNT": SOURCE_COUNT,
+    "POD_METADATA_COUNT": rb"MegaMoE metadata count timeout:(?![ \t]*rank=%)",
     "DEVICE_TIMEOUT": rb"(?:ai[ ]?core|npu|hccl) timeout|device task exception|watchdog timeout",
 }
 STATES = set(
@@ -28,6 +45,48 @@ STATIC_FAIL DUPLICATE NO_CHANGE REVIEW_DEFERRED SEARCH_PROGRESS SEARCH_BETTER SE
 
 def signals(data):
     return {key for key, pattern in SIGNALS.items() if re.search(pattern, data, re.I)}
+
+
+def count_waits(data):
+    """Aggregate observed messages. Duplicated prints are not independent device failures."""
+    # POD prints the source but omits the destination. Only accept an explicit
+    # same-line worker prefix in the single-node rank == LOCAL_RANK harness.
+    tagged = re.compile(
+        rb"^\[rank([0-7])\]:[ \t]*"
+        + SOURCE_COUNT
+        + rb" core=([0-9]{1,2}) expert=([0-9]{1,2}) source=([0-7])[ \t]*\r?$",
+        re.M | re.I,
+    )
+    observations = sum(1 for _ in re.finditer(SOURCE_COUNT, data, re.I))
+    summary = dict(
+        messages=observations,
+        unknown=observations,
+        remote=0,
+        sender_bypasses_epoch=0,
+        receiver_passed_epoch=0,
+    )
+    for match in tagged.finditer(data):
+        dst, core, expert, source = map(int, match.groups())
+        try:
+            path = classify(dst=dst, source=source, local_expert=expert, core=core)
+        except ValueError:
+            continue
+        summary["unknown"] -= 1
+        summary["remote"] += path["remote"]
+        summary["sender_bypasses_epoch"] += not path["sender_waits_epoch"]
+        summary["receiver_passed_epoch"] += path["receiver_passed_local_epoch_wait"]
+    return summary
+
+
+def recorded_build(data):
+    """Only the paired sha256sum lines emitted by scripts/v8.sh, before torchrun."""
+    lines = re.finditer(rb"^([a-f0-9]{64})  build/(backbone40|pod_ep8)\.so\r?$", data, re.M)
+    first, second = next(lines, None), next(lines, None)
+    if not first or not second or next(lines, None):
+        return None
+    if first[2] != b"backbone40" or second[2] != b"pod_ep8" or first.end() + 1 != second.start():
+        return None
+    return dict(backbone40=first[1][:12].decode("ascii"), pod_ep8=second[1][:12].decode("ascii"))
 
 
 def revision(value):
@@ -73,15 +132,20 @@ def controller(root):
 def trial(root):
     # The manual v12 launcher tees the whole run. A short tail can lose the first failing rank.
     hints = set()
+    extra = {"build_sha256_prefixes": None}
     with (root / "output.log").open("rb") as f:
         if os.fstat(f.fileno()).st_size:
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 hints = signals(data)
+                extra["build_sha256_prefixes"] = recorded_build(data)
+                if "POD_SOURCE_COUNT" in hints:
+                    extra["source_count_waits"] = count_waits(data)
     return dict(
         commit=revision((root / "commit").read_text(encoding="ascii").strip()),
         rank_files=sum((root / f"rank{i}.json").is_file() for i in range(8)),
         summary_present=(root / "summary.json").is_file(),
         device_signals=sorted(hints),
+        **extra,
     )
 
 
