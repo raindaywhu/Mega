@@ -643,6 +643,66 @@ def dg_stage(src, name, arg, repo="deepgemm"):
 POD_STAGES = {"mega_mhc.hpp": "mega_mhc_dual_stage", "mega_moe.hpp": "mega_moe_a4_stage"}
 
 
+def pod_route_guard(text, name, *, restore=False):
+    """Stop before using a corrupt B64 raw route. Keep the original value and all waits."""
+    if name == "comm/mega_moe.hpp":
+        sites = (
+            (
+                "send",
+                "token_topk_idx",
+                "                const uint32_t weight_bits = *kWorkspace.input.topk_weights.",
+            ),
+            (
+                "inverse",
+                "token_metadata",
+                "                const auto src_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets);",
+            ),
+        )
+        printer, stop = "__asc_simt_vf::printf", "__trap"
+    elif name == "mega_moe.hpp":
+        sites = (
+            (
+                "pull",
+                "token_metadata",
+                "            const uint32_t src_token_idx = source_token(token_metadata);",
+            ),
+        )
+        printer, stop = "__asc_aicore::printf", "trap"
+    else:
+        return text
+    if not restore and "MEGA_EP8_ROUTE_OOB" in text:
+        raise ValueError("duplicate route guard")
+    for site, value, anchor in sites:
+        indent = anchor[: len(anchor) - len(anchor.lstrip())]
+        guard = f"""#if defined(MEGA_BACKBONE) && !MEGA_POD_PACKED_COMBINE && !MEGA_POD_COMBINE_URMA
+{indent}if constexpr (!kLowLatency && kConfig.native_a4 && kConfig.num_ranks == 8 &&
+{indent}              kConfig.num_experts == 384 && kConfig.num_shared_experts == 1 &&
+{indent}              kConfig.num_max_tokens_per_rank == 64 && kConfig.num_topk == 6 &&
+{indent}              kConfig.hidden == 5120 && kConfig.intermediate_hidden == 2304 &&
+{indent}              kConfig.pod_union_sync == layout::PodUnionSync::kOff) {{
+{indent}    if (static_cast<uint32_t>({value}) >= kConfig.num_max_tokens_per_rank * kConfig.num_topk) {{
+{indent}        {printer}("MEGA_EP8_ROUTE_OOB site={site}\\n");
+{indent}        {stop}();
+{indent}        return;
+{indent}    }}
+{indent}}}
+#endif
+"""
+        old, new = anchor, guard + anchor
+        text = once(text, new, old) if restore else once(text, old, new)
+    return text
+
+
+def pod_reference_comm(text, name="comm/mega_moe.hpp"):
+    """Restore only the exact diagnostic for existing locked line and hash checks."""
+    if "MEGA_EP8_ROUTE_OOB" not in text:
+        return text
+    base = pod_route_guard(text, name, restore=True)
+    if pod_route_guard(base, name) != text:
+        raise ValueError("unexpected route guard")
+    return base
+
+
 def pod_header(src, name):
     # The upstream package build renames includes and C++ namespaces. Isolate
     # the JIT switches as well so A8 and A4 can coexist in one translation unit.
@@ -860,7 +920,7 @@ def generate(bank):
         text = add(
             "include/deep_gemm_pod/" + name,
             "pod/" + DG_ROOT + name,
-            lambda src, name=name: pod_header(src, name),
+            lambda src, name=name: pod_route_guard(pod_header(src, name), name),
         )
         todo.update(set(re.findall(r'^\s*#include [<"]deep_gemm_pod/([^>"]+)[>"]', text, re.M)) - seen)
 

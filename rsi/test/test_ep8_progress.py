@@ -27,6 +27,8 @@ def test_shared_and_route_dependencies(tmp_path):
             if name in base:
                 return base[name]
             text = (include / name).read_text()
+            if name == "comm/mega_moe.hpp":
+                text = device.pod_reference_comm(text)
             raw = text.replace("deep_gemm_pod", "deep_gemm").replace("MEGA_POD_", "DEEP_GEMM_")
             assert upstream.digest(raw) == upstream.HASHES["pod/" + device.DG_ROOT + name]
             assert device.pod_header(raw, name) == text

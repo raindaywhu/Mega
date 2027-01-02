@@ -44,6 +44,7 @@ def headers(reuse):
     for name in HEADERS:
         src = (reuse / "include/deep_gemm_pod" / name).read_text()
         if name == "mega_moe.hpp":
+            src = device.pod_reference_comm(src, name)
             if upstream.digest(src) != STAGE_SHA:
                 raise ValueError("unexpected generated stage")
         else:
