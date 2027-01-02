@@ -76,6 +76,47 @@ def test_epoch_boundary():
         counts.classify(dst=1, source=1, local_expert=32, core=1)
 
 
+@pytest.mark.parametrize(
+    "shift,original,isolated",
+    [
+        (0, (128, 160, 32, 1024), 128),
+        (32, (128, 192, 64, 1536), 224),
+        (64, (128, 160, 32, 1024), 192),
+        (96, (192, 256, 64, 2048), 224),
+    ],
+)
+def test_count_sector_ownership(shift, original, isolated):
+    sectors, pairs, shared, words = original
+    assert counts.sector_geometry(shift, isolated=False) == dict(
+        words=3072,
+        sectors=sectors,
+        sender_sector_pairs=pairs,
+        shared_sectors=shared,
+        shared_words=words,
+        synthetic_l0_nonempty_shared=24 if shift in (0, 32) else 0,
+    )
+    assert counts.sector_geometry(shift, isolated=True) == dict(
+        words=3072,
+        sectors=isolated,
+        sender_sector_pairs=isolated,
+        shared_sectors=0,
+        shared_words=0,
+        synthetic_l0_nonempty_shared=0,
+    )
+
+
+def test_count_slot_ranges_and_rejected_coordinates():
+    for dst in range(8):
+        first = range(16, 32) if dst % 2 else range(32)
+        second = range(64, 96) if dst % 2 else range(64, 80)
+        assert [counts.count_slot(dst, e) for e in range(48)] == [*first, *second]
+    for args in ((8, 0), (0, 48), (0, -1), (False, 1)):
+        with pytest.raises(ValueError):
+            counts.count_slot(*args)
+    with pytest.raises(ValueError):
+        counts.sector_geometry(16, isolated=True)
+
+
 def fixture(nroots):
     model = NS(ready=True, rank=3, roots=[], records=torch.zeros((40, 128), dtype=torch.uint8))
     for k in range(nroots):
