@@ -34,7 +34,14 @@ enum Slot : unsigned {
     IDS, MAPPED, READ_IDS, KV2, KV3, WIN2, WIN3, USED, COUNT
 };
 template<class T>
-KV_FN KV_GM T* ptr(Table t, unsigned k) { return __builtin_bit_cast(KV_GM T*, t[k]); }
+KV_FN KV_GM volatile T* ptr(Table t, unsigned k) {
+    // FlashMLA's vector/cube pass can leave stale zero lines in the SIMT data
+    // cache for host-published table entries. Table slots are immutable, so a
+    // non-cacheable load is both safe and required across the cross-layer edge.
+    KV_GM const volatile uint64_t* slot = t + k;
+    uint64_t raw = *slot;
+    return __builtin_bit_cast(KV_GM T*, raw);
+}
 KV_FN uint32_t bits(float x) { return __builtin_bit_cast(uint32_t, x); }
 KV_FN float as_float(uint32_t i) { return __builtin_bit_cast(float, i); }
 KV_FN float bf16(uint16_t b) { return as_float(uint32_t(b) << 16); }
@@ -77,7 +84,7 @@ KV_FN float unpack4(unsigned v) {
     float x = a <= 4 ? .5f * float(a) : (a == 5 ? 3.f : (a == 6 ? 4.f : 6.f));
     return v & 8 ? -x : x;
 }
-KV_FN float rotate(float x, float partner, unsigned d, KV_GM const float* rope) {
+KV_FN float rotate(float x, float partner, unsigned d, KV_GM const volatile float* rope) {
     const unsigned pair = (d & 63) >> 1;
     return rounded(x * rope[pair] + (d & 1 ? partner : -partner) * rope[pair + 32]);
 }
@@ -91,7 +98,7 @@ KV_FN uint64_t addr(unsigned id, unsigned pitch) {
 // Scratch lanes [0,512) hold the pre-RoPE latent, [512,640) index K,
 // [640,1152) reduction, [1152,1664) rotated KV. All units in FP32 words.
 template<unsigned N>
-KV_FN void rms(Scratch x, Scratch tmp, KV_GM const uint16_t* weight, float eps) {
+KV_FN void rms(Scratch x, Scratch tmp, KV_GM const volatile uint16_t* weight, float eps) {
     KV_FOR(i, N) tmp[i] = x[i] * x[i];
     KV_SYNC();
     for (unsigned step = N / 2; step; step /= 2) {
@@ -102,7 +109,7 @@ KV_FN void rms(Scratch x, Scratch tmp, KV_GM const uint16_t* weight, float eps) 
     KV_SYNC();
 }
 
-KV_FN void store_c2_mxfp4(Scratch src, KV_GM uint8_t* dst) {
+KV_FN void store_c2_mxfp4(Scratch src, KV_GM volatile uint8_t* dst) {
     KV_FOR(g, 32) {
         float peak = 0;
         for (unsigned j = 0; j < 16; ++j) {
@@ -166,7 +173,7 @@ KV_VF void prepare_index(Table t, unsigned b, KV_GM const float* projected,
     }
 }
 
-KV_FN void store_index(Scratch src, KV_GM uint8_t* page, unsigned row) {
+KV_FN void store_index(Scratch src, KV_GM volatile uint8_t* page, unsigned row) {
     // DeepGEMM paged layout without the optional Ascend shuffle.
     // 64 x 64 data bytes followed by a separate 64 x 4 scale plane.
     KV_FOR(g, 4) {

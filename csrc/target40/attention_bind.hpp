@@ -1,4 +1,5 @@
 #pragma once
+#include "host_gm.hpp"
 namespace mega::v41 {
 inline bool valid_attention(void** t, unsigned count, uint64_t* mirror, unsigned pages,
                             unsigned pitch, unsigned ipitch, unsigned wpitch, unsigned stride,
@@ -17,9 +18,11 @@ inline AttentionPair bind_attention(void** t, uint64_t* mirror, unsigned pages,
                                     unsigned stride, void** z, aclrtStream stream) {
     // z follows mega/target40/attention.py. Every layer has private weights
     // and output taps. Only dead temporaries are overwritten.
+    using BF16K = deep_gemm::gm_ptr<bfloat16_t, deep_gemm::Major::K>;
     AttentionPair a{{},{},{},bind_score(t,pages,ipitch,stride),mirror,
-        {{5120,reinterpret_cast<uintptr_t>(z[27])},{5120,reinterpret_cast<uintptr_t>(z[28])},
-         {1056,reinterpret_cast<uintptr_t>(z[29])}}};
+        {host_gm<BF16K>(5120,reinterpret_cast<uintptr_t>(z[27])),
+         host_gm<BF16K>(5120,reinterpret_cast<uintptr_t>(z[28])),
+         host_gm<deep_gemm::gm_ptr<float>>(1056,reinterpret_cast<uintptr_t>(z[29]))}};
     void* edge[] = {z[11],t[kv::SWA],z[14],z[15],z[16],t[kv::LONG_KV],t[kv::MAPPED],z[12],z[13],
                     z[17],z[18],z[19],z[20],z[21],z[22],z[23],z[24],z[25],z[26],t[kv::USED]};
     bind_flash(edge,stream,a.p,a.aux,a.layers[0].wo);

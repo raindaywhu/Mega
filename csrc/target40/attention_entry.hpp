@@ -57,6 +57,6 @@ extern "C" int mega_attention_pair(void** t, unsigned count, uint64_t* mirror, u
     using namespace mega::v41;
     if (!valid_attention(t,count,mirror,pages,pitch,ipitch,wpitch,stride,z,nz)) return -1;
     auto args = bind_attention(t,mirror,pages,pitch,ipitch,wpitch,stride,z,stream);
-    mega::v41::decode_attention<<<32,0,stream>>>(args);
+    mega::v41::decode_attention<<<32,219392,stream>>>(args);
     return static_cast<int>(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL));
 }
