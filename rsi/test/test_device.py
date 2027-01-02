@@ -556,6 +556,9 @@ def test_backbone_host_abi(package, tmp_path, policy):
     )
     # Last replay uses route capture. Compare the complete ordered edge
     # sequence, including the 40 diagnostic joins, not only its histogram.
+    inner, pipeline = mpmd.V12_PROFILES["pipe"]
+    tiles, local = mpmd.V11_PROFILES[inner]
+    pipe = (3, 1, 1, *mpmd.V10_PROFILES[tiles], *local, *pipeline)
     subprocess.run(
         [
             sys.executable,
@@ -571,6 +574,9 @@ assert lib.mega_v9_policy() == {policy[0] * 100 + policy[2] * 10 + policy[1]}
 replay_host(path)
 lib.edge_sequence.restype = ctypes.c_char_p
 assert lib.edge_sequence().decode() == {expected!r}
+if {policy in ((0, 0, 0), pipe)}:
+    from rsi.test.ep8_root_replay import replay_roots
+    replay_roots(path, window={policy == pipe})
 """,
         ],
         cwd=ROOT,

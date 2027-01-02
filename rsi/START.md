@@ -102,8 +102,9 @@ python3 rsi/loop.py status --state rsi/run-backbone-v12
 
 ## v12 主任务
 
-- **先确认已有实现在哪一段通过**　保留在途测试。若仍卡在首前向，先查是否有[原生 POD 与独立 stage 的同分布对照](../docs/V12.md#ep8-native-control)。加载布局库不能算运行了独立算子。缺证据且原预算允许时，用现有产物做这一次对照，首错即停。不在整图叠加新补丁。已有等价证据或已过这一关就直接往后走。
-- **第六轮 EP8 计数与归并等待**　两边通过后按[锁定调度回放和分段判据](../docs/V12.md#ep8-progress)核对整图。保留原始索引和 epoch 等待，diag-03 至 05 仅作诊断记录。沿用第五轮同一偏移探针，已有结果不重跑，不为进度字段另开试验。
+- **先打通 40 层 Megakernel**　按[设备母版与整图对照](../docs/V12.md#ep8-backbone-control)执行。对照 TPOT41 SuperKernel B 的层循环和状态交接，保留 Mega 的 B64、TP1、EP8、W4A4 与现场合编修复。直接沿用原生设备函数，保留布局校验，不另排独立 MegaMoE 或 stage 测试。只认已通过的整图产物为正确性基线。
+- **第六轮 EP8 计数与归并等待**　保留在途 pipe 和[已约定的单变量偏移检查](../docs/V12.md#ep8-progress)。保留原始索引和 epoch 等待，diag-03 至 05 仅作诊断记录。已有结果不重跑，不为进度字段另开试验。
+- **缺少全层通过版本**　偏移一致后仍需区分外层流水和 EP8 内部故障时，才在独立副本中使用同一修复树的 v9 grid 档。v12 base 仍有流水。保留原预算及设备准入，不在已有实验中切档。grid 同样停在 412 就检查同层计数发布，若通过先冻结该档做真实权重逐层对照，避免先扫性能矩阵。已有通过版本无需回退。
 - **原始路由越界**　若偏移已核对且首错指向 ec334 的返回写或拉取地址，按[路由编号回放与三处检查](../docs/V12.md#ep8-route-word)分流。仅在原预算内单独验证诊断候选，保留原始值。若先卡在 412，继续计数排查。
 - **初始化顺序候选**　仅在原偏移对照通过、证据仍指向 388 的初始化顺序时，参照[发送核初始化返回槽](../docs/V12.md#ep8-owner-init)在独立副本验证。保留在测树，禁止与偏移探针或 diag-05 叠加。候选产物的离线交接加 `--owner-init`，旧版照常。
 - **接收清零候选**　先用已有日志核对[计数区间分布](../docs/V12.md#ep8-deferred-clear)。仅当偏移和索引通过、已证实责任核发布、首错仍集中在双发送核区间时，才在原预算内独立验证 825b2d5。保留 388，不与初始化候选或其他诊断叠加。
@@ -115,7 +116,7 @@ python3 rsi/loop.py status --state rsi/run-backbone-v12
 - 依据 Ascend C 3510 的 [arrive](https://asc.gitcode.com/api/SIMD-API/c_api/sync/inter_core_sync/asc_sync_inter_arrive.html) 与 [wait](https://asc.gitcode.com/api/SIMD-API/c_api/sync/inter_core_sync/asc_sync_inter_wait.html) 约束，AIV 的 inter-arrive 可选 MTE2、MTE3、V，不能用 S。inter-wait 可以用 S。检查器只筛直接写出的 `asc_sync_inter_arrive(PIPE_S, …)`，包括未激活分支，不展开宏、不判定别名、核类型或可见性。核对实际加载的二进制，按活跃分支和相同 flag 检查到达及等待指令。不要以全文件的指令总数推断已配对。同步超时先确认设备健康、进程退出和资源授权，保留当前候选的诊断证据。
 - 在独立工作树重新生成设备包。执行 python3 rsi/mpmd.py mega/target40/mpmd.json v12-pipe。确认全部离线回归包含固定上游和 v12 延迟生产者测试。合编 csrc/backbone40.asc，默认 pipe。检查 preflight、v12_smoke 与首个真实失败，不通过减层、切换诊断入口或放松精度推进。
 - 在已分配且与控制器错开的独占八卡时段，先验证单档 `pipe` 的 EP8 五项重入。同步修复期间即可并行准备原生同一步的八份快照，在 CPU 上运行 [weight_step.sh check](../docs/V12.md#ep8-weight-step)。路由采集在每层额外执行 `join_grid()`，也要核对这条分支的 AIV 到达指令。设备由总控串行调度。超时先确认所有进程及设备状态，开发子会话只修改隔离目录中的候选及新增测试。
-- 第一份真实耗时优先于全档扫描。五项重入通过后，快照齐备就先跑 [golden pipe 和无采集计时](../docs/V12.md#ep8-weight-step)。在下一次构建前保留同一份产物。只回传候选 SHA、二进制短摘要、实际上下文范围、样本数、逐层校验结果、八卡 `ep8_wall` 均值及 P50/P95、`launch_skew` 和 `max_rank_event` P50/P95，注明单位与固定步回放。失败时回传第一个差异或缺少的导出字段。不要为此追加预算。
+- 第一份真实耗时优先于全档扫描。五项重入通过后，快照齐备就先跑[已通过档位的 golden 和无采集计时](../docs/V12.md#ep8-weight-step)。在下一次构建前保留同一份产物。只回传候选 SHA、二进制短摘要、实际上下文范围、样本数、逐层校验结果、八卡 `ep8_wall` 均值及 P50/P95、`launch_skew` 和 `max_rank_event` P50/P95，注明单位与固定步回放。失败时回传第一个差异或缺少的导出字段。不要为此追加预算。
 - 已有同批次相邻两步原生快照时，在独立工具工作树做 [CPU 交接检查](../docs/V12.md#ep8-advance-check)。单步 golden 通过并保留首份无采集计时后，在原预算内用 [advance 两步精度回放](../docs/V12.md#ep8-advance-replay)保留前一步设备缓存，逐步对照。只回传覆盖计数、两步最大最终相对误差或首次失败的步号、rank、层和字段。只有一份快照时继续单步主线，不为等第二步推迟首次计时。
 - 按 docs/V12.md 逐项核对。Wv→O 先查本组两半的 MidStored、首块直送、环形 1/2/4/8/16 覆盖和槽位代际。QA 查两次 K 发布、4 个 M16 分片的数据和 MX、两种 N 波及本地 14 号事件。Flash→Wv 查 L1 四槽的延迟归还、K 顺序、额外 L1→L0B 搬运和 AIV 反压。核对跨步旧标记、真实首块时间线及所有权重请求。
 - 过真实精度后，首个单变量对照运行 `bash scripts/v12.sh abba pipe both`，按 both/pipe/pipe/both 顺序固定 WO=2、QA=1，只改变 Flash→Wv 的 LEAD。pipe/base 同时变三项，仅作总体对照。再按瓶颈选 range/merged、stripe/base、compact/stripe、lead4/lead2 和 direct/both。可用 bash scripts/v12.sh screen 代替逐项对照。保留 comparison.json、最慢 rank 整步 P50/P95、重试、HBM、L2、MTE、取指、Cube 利用率和 EP 尾部。fine 单独对照 fine0。静态集合数、首片可发指令和合成测量仅供定位。
@@ -127,13 +128,13 @@ python3 rsi/loop.py status --state rsi/run-backbone-v12
 
 - 先修第一个合编或数值错误。全程保留 v6 KV 与 Attention 消费端负控。preflight 的 v7 有 8 例。审计在线模板的 3 段 score、同分 ID、轮换清理和跨团队归并。确认生产在线分支无完整 logits 写回。
 - 设备空闲且已分配时，在服务器同版干净工作树执行 bash scripts/v7.sh single "$DEVICE"。手动脚本需同步上游缓存。若单独的 DeepSelect 探针失败，先修探针，同时用不带 --select 的 mega.bench_v7 保持三组主路径进展。分开报告 v6、lean、online、selector_only 的原始样本和 trace，不能把 selector_only 当作完整注意力耗时。
-- 只有需要定位两层边界、原预算允许且有整组独占八卡时才执行 bash scripts/v7.sh ep8。脚本会重编并顺序执行旧版原生 POD 差分和 mega_chain_ep8，不作为每轮固定前置项。核对八个 rank、两层独立根、真实投影列 scale 到 L3、L3 激活毒化、输入扰动和恢复。禁止由单卡控制器发起集合通信。没有八卡时继续单卡回归、合编和其他可独立开发任务，明确列出未验项。
+- 两层旧回归只查已有证据。当前 EP8 问题在 40 层入口定位，不为此重跑 v7 原生 POD 差分。禁止由单卡控制器发起集合通信。没有八卡时继续独立的离线回归，明确列出未验项。
 - 只把完成的关卡交给下一轮。每轮记录 SHA、设备栈、首个错误或瓶颈、唯一改动、反例、回退条件和恢复命令。在单次 40 层真实启动前，不接受代理、分层 host 调用、预注入 L3 或纯控制流作结题依据。
 
 ## 验证与持续迭代
 
 1. 观察 controller.log、STATUS.json、device-manifest.json、preflight.json。先核对完整主干、八个独立编译探针和三个诊断库的命令、日志、二进制和实际安装版本，再检查 B64 FlashMLA→Wo 单次与同 kernel 两遍重入的数值及失效反例。继续看 preflight.json 的 cross_layer 中 l2_l3_kv、l2_l3_attn 与 v7。EDGE_PASS 只说明诊断数值通过，不能跳关。控制器会将初始失败传给子会话，检查首轮真实回执和下一轮是否自动推进。若存在未决作业、NPU 异常或超时，检查远端的进程、卡健康和最后等待事件，按 README 恢复，禁止盲目 --confirm-idle。
-2. 直接调用 build/reuse 中由控制器生成的上游设备函数和 csrc/target40/ 适配器。避免从头重写成熟流水或从设备调用 Python、aclnn、JIT launcher。优先解决显式参数、布局、grid、EMPTY 事件、回收、重入和数值问题。确认 Q-A ×2 是否与部署匹配，核对 POD 5b92e13 与现场 wheel 的可见文件差异和实际 B64 分支。直接接 bind_pod_b64、hc_expert_b64、gate_b64、ep8_w4a4。有独占八卡时按 docs/POD_A4W4.md 在独立同版环境执行八卡差分，不能借用未知版本的裸指针。只有单卡时继续 L2→L3，保留待测记录。仅将 ep8_w4a8 用作对照。
+2. 直接调用 build/reuse 中由控制器生成的上游设备函数和 csrc/target40/ 适配器。避免从头重写成熟流水或从设备调用 Python、aclnn、JIT launcher。优先解决显式参数、布局、grid、EMPTY 事件、回收、重入和数值问题。确认 Q-A ×2 是否与部署匹配，核对 POD 5b92e13 与现场 wheel 的可见文件差异和实际 B64 分支。直接接 bind_pod_b64、hc_expert_b64、gate_b64、ep8_w4a4。按 docs/POD_A4W4.md 核对设备函数和工作区布局，在整图中验证交接，不能借用未知版本的裸指针。只有单卡时继续 L2→L3，保留待测记录。仅将 ep8_w4a8 用作对照。
 3. 每关按 reuse 清单和 upstream/INDEX.md 行动。若不兼容，在 mega/target40/ports.json 留下原因、来源、替代符号和独立差分。检查每轮 device-reuse.json、reused-tests.json 和 evidence.json。独立复核者必须追踪生产入口到输出的真实调用。提供从真实计划导出的 mega/target40/mpmd.json。不要靠诊断路径、注释、死分支、弱化验证或多发射过关。
 4. 全量入口优先。定位到前段后修复 mega_kv_pair 和 mega_attention_pair 的首个实际失败，保留诊断 ABI。覆盖连续换页、真实量化、CANN 对照和 36864→32768 行距切换。让独立测试者扩展用例，保留同址重放和旧值反例。第三关以 chain_entry.hpp 已接通的候选为起点，验证 mHC、Gate、共享及路由专家和残差，禁止外供 L3。继续 L0–3、L13–15、L19–25、L37–39、真实设备内 EP8、40 层主干、生成和服务。优先整段保留原始 32 组角色和到达计数。不能强行把 MegaMoE 缩到子网格。
 5. 提前准备独立服务评测器、真实权重和整组 8 卡预约。按 rsi/SERVICE.md 冻结独立评测器及 SHA。首轮挑战同栈、同精度、同拓扑、同流量下最快合格原生路径，保留 CANN 和 FlashMLA+DeepSelect 各自命中证据。后续先挑战最佳候选，再独立复测原生。逐 rank 核实真实单启动。按 ABBA、独立留出集和最慢 rank 复测，测出瓶颈后再单变量优化 SF 转置、精确 TopK、布局交接、专家整批聚合、通信等待和指令缓存。measured_only 不得声明领先。
