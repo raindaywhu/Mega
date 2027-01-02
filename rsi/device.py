@@ -643,6 +643,58 @@ def dg_stage(src, name, arg, repo="deepgemm"):
 POD_STAGES = {"mega_mhc.hpp": "mega_mhc_dual_stage", "mega_moe.hpp": "mega_moe_a4_stage"}
 
 
+def pod_owner_dispatch(src, *, restore=False):
+    """Tie each placeholder to the sender whose count enables the inverse write."""
+
+    def edit(text, old, new):
+        # Offline controls undo only these exact edits, then verify the source lock.
+        return once(text, new, old) if restore else once(text, old, new)
+
+    anchor = "    constexpr bool kSlots = kUseSlotTable<kWorkspace, kLowLatency>;"
+    src = edit(
+        src,
+        anchor,
+        anchor
+        + """
+#if defined(MEGA_BACKBONE) && !MEGA_POD_PACKED_COMBINE
+    constexpr bool kOwnerInit = !kLowLatency && kConfig.native_a4 &&
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff && kConfig.num_ranks == 8 &&
+        kConfig.num_experts == 384 && kConfig.num_shared_experts == 1 &&
+        kConfig.num_max_tokens_per_rank == 64 && kConfig.num_topk == 6 &&
+        kConfig.hidden == 5120 && kConfig.intermediate_hidden == 2304;
+#else
+    constexpr bool kOwnerInit = false;
+#endif""",
+    )
+    src = edit(
+        src,
+        """                // Core 0 initializes every route's destination before publishing this epoch
+                if (core_idx == 0)""",
+        """                // A masked slot has no expert owner or reply. Only core 0 initializes it.
+                // Valid slots are initialized before their own sender's fence and count.
+                if (kOwnerInit && expert_idx != ~uint32_t{0}
+                        ? (expert_idx >= expert_begin && expert_idx < expert_end)
+                        : core_idx == 0)""",
+    )
+    # Keep core 0's epoch publication for retirement, both staging fences, the
+    # whole VF rendezvous before send_counts and all 32 receive participants.
+    return edit(
+        src,
+        "if (core_idx != 0 and thread_idx == 0)\n                DG_SIMT_WAIT_UNTIL(",
+        "if (!kOwnerInit and core_idx != 0 and thread_idx == 0)\n                DG_SIMT_WAIT_UNTIL(",
+    )
+
+
+def pod_reference_comm(text):
+    """Recover the locked control before checks that use original line numbers."""
+    if "kOwnerInit" not in text:
+        return text
+    control = pod_owner_dispatch(text, restore=True)
+    if pod_owner_dispatch(control) != text:
+        raise ValueError("unexpected POD owner transform")
+    return control
+
+
 def pod_header(src, name):
     # The upstream package build renames includes and C++ namespaces. Isolate
     # the JIT switches as well so A8 and A4 can coexist in one translation unit.
@@ -860,7 +912,9 @@ def generate(bank):
         text = add(
             "include/deep_gemm_pod/" + name,
             "pod/" + DG_ROOT + name,
-            lambda src, name=name: pod_header(src, name),
+            lambda src, name=name: pod_header(
+                pod_owner_dispatch(src) if name == "comm/mega_moe.hpp" else src, name
+            ),
         )
         todo.update(set(re.findall(r'^\s*#include [<"]deep_gemm_pod/([^>"]+)[>"]', text, re.M)) - seen)
 
