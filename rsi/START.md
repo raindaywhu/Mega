@@ -88,6 +88,8 @@ python3 rsi/loop.py status --state rsi/run-backbone-v12
 
 ## v12 主任务
 
+- **3510 核间到达检查**　在生成设备包后、合编或重新上板前，从含检查器的工作树运行 `python3 rsi/check_inter_sync.py --root "$CANDIDATE" --generated`，其中 CANDIDATE 是实际在测候选根目录。只读源码时去掉 `--generated`，这不覆盖生成头。退出 1 表示发现不支持的直接调用，退出 2 表示检查不完整，先核对再上板。检查工具可单独使用，不需要切换在测分支。不要把命中问题的旧基线再发到设备复现超时。
+- 依据 Ascend C 3510 的 [arrive](https://asc.gitcode.com/api/SIMD-API/c_api/sync/inter_core_sync/asc_sync_inter_arrive.html) 与 [wait](https://asc.gitcode.com/api/SIMD-API/c_api/sync/inter_core_sync/asc_sync_inter_wait.html) 约束，AIV 的 inter-arrive 可选 MTE2、MTE3、V，不能用 S。inter-wait 可以用 S。检查器只筛直接写出的 `asc_sync_inter_arrive(PIPE_S, …)`，包括未激活分支，不展开宏、不判定别名、核类型或可见性。核对实际加载的二进制，按活跃分支和相同 flag 检查到达及等待指令。不要以全文件的指令总数推断已配对。同步超时先确认设备健康、进程退出和资源授权，保留当前候选的诊断证据。
 - 在独立工作树重新生成设备包。执行 python3 rsi/mpmd.py mega/target40/mpmd.json v12-pipe。确认全部离线回归包含固定上游和 v12 延迟生产者测试。合编 csrc/backbone40.asc，默认 pipe。检查 preflight、v12_smoke 与首个真实失败，不通过减层、切换诊断入口或放松精度推进。
 - 在已分配且与控制器错开的独占八卡时段，先运行 bash scripts/v12.sh build pipe、bash scripts/v12.sh ep8 base 和 bash scripts/v12.sh ep8 matrix。收齐每档 8 份 pipeline、inner、tiles、schedule 和输出。遇到超时先确认所有进程及设备状态。开发子会话只修改隔离目录中的候选及新增测试，设备由总控串行调度。
 - 按 docs/V12.md 逐项核对。Wv→O 先查本组两半的 MidStored、首块直送、环形 1/2/4/8/16 覆盖和槽位代际。QA 查两次 K 发布、4 个 M16 分片的数据和 MX、两种 N 波及本地 14 号事件。Flash→Wv 查 L1 四槽的延迟归还、K 顺序、额外 L1→L0B 搬运和 AIV 反压。核对跨步旧标记、真实首块时间线及所有权重请求。
