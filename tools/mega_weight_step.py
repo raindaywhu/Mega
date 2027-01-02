@@ -5,6 +5,7 @@ to trace, generation, quality or service evidence.
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -168,7 +169,9 @@ def measure(model, data, expected_digest, samples, npu, barrier, clock=time.mono
     return times, windows
 
 
-def worker(case_dir, ref, outputs, folder, samples):
+@contextlib.contextmanager
+def ep8_group(case_dir, ref, model_type, *, capture):
+    """Share the checked local EP8 setup. Do not retry collectives on a failed group."""
     import torch.distributed as dist
 
     if tuple(os.getenv(k) for k in ("WORLD_SIZE", "LOCAL_WORLD_SIZE", "TASK_QUEUE_ENABLE")) != (
@@ -196,12 +199,12 @@ def worker(case_dir, ref, outputs, folder, samples):
     if dist.get_rank() != rank:
         raise RuntimeError("rank mismatch")
     lib = check_pod.library(POD_LIB)
-    model = FixedStep(
+    model = model_type(
         pages=data["pages"],
         device=torch.device(f"npu:{rank}"),
         rank=rank,
         library=BINARY,
-        capture=False,
+        capture=capture,
         paired=ref["sparse_policy"] == "paired",
         window=bool(ref["schedule"]["window"]),
     )
@@ -211,12 +214,18 @@ def worker(case_dir, ref, outputs, folder, samples):
             dist.group.WORLD, 384, 64, 6, 5120, 2304, num_shared_experts=1, input_dtype=torch.int8
         )
         roots.append((buf, check_pod.offsets(buf, rank, lib)))
-    golden.prepare(model, data, roots)
-    times, windows = measure(model, data, outputs[rank], samples, torch.npu, dist.barrier)
+    yield model, data, roots, dist
     dist.barrier()
     for buf, _ in roots:
         buf.destroy()
     dist.destroy_process_group()
+
+
+def worker(case_dir, ref, outputs, folder, samples):
+    with ep8_group(case_dir, ref, FixedStep, capture=False) as (model, data, roots, dist):
+        rank = model.rank
+        golden.prepare(model, data, roots)
+        times, windows = measure(model, data, outputs[rank], samples, torch.npu, dist.barrier)
     record = dict(
         rank=rank,
         run=folder.name,

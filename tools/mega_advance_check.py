@@ -9,7 +9,11 @@ import torch
 
 from mega.target40 import golden
 from mega.target40.backbone import BANKS, ENGRAM, EXT, EngramWindow, admission, cached_rows, check
-from tools.mega_weight_step import identity, inspect_rank
+
+if __package__:
+    from .mega_weight_step import identity, inspect_rank
+else:
+    from mega_weight_step import identity, inspect_rank
 
 
 class Mismatch(ValueError):
@@ -98,7 +102,23 @@ def transition(before, after):
     )
 
 
-def check_pair(first, second):
+def check_successor(first, second):
+    """T is backed by an accepted capture. Check T+1 before opening the EP8 group."""
+    for k in ("wo", "residual", "moe", "topk2", "mapped", "used", "result"):
+        previous = first["expected"][k]
+        check(second["expected"][k], (previous.dtype, *previous.shape), k)
+    for data in (first, second):
+        src = data["inputs"]
+        check(src["embedding"], (torch.bfloat16, 64, 5120), "embedding")
+        if len(src["rotation"]) != 40:
+            raise Mismatch("rotation count")
+        for r in src["rotation"]:
+            check(r, (torch.float32, 64, 64), "rotation")
+        for layer in BANKS:
+            check(src["rope"][layer], (torch.float32, 64, 64), "rope")
+
+
+def check_pair(first, second, *, reference=None):
     """Map one rank pair at a time. Never read the packed weight payload."""
     counts = [torch.zeros(40, 384, dtype=torch.int64) for _ in range(2)]
     stats = [[], []]
@@ -107,6 +127,10 @@ def check_pair(first, second):
         try:
             pair = [golden.case(path, rank) for path in (first, second)]
             keys = [(identity(d), d["pages"]) for d in pair]
+            if reference is not None:
+                if keys[0] != (reference["provenance"], reference["pages"]):
+                    raise Mismatch("different input from captured golden")
+                check_successor(*pair)
             if rank == 0:
                 sources = keys
             elif keys != sources:

@@ -297,3 +297,11 @@ def test_launcher_checks_before_single_group_and_never_retries(tmp_path):
     rc, log = run("time", "golden", "3")
     assert rc == 17 and log.count("launcher") == 1 and "--nproc-per-node=8" in log
     assert "summary" not in log
+    assert run("advance", "golden", "missing") == (2, "")
+    (tmp_path / "next").mkdir()
+    rc, log = run("advance", "golden", "next", stop="yes")
+    assert rc != 0 and "launcher" not in log
+    rc, log = run("advance", "golden", "next")
+    assert rc == 17 and log.count("launcher") == 1 and "summary" not in log
+    assert "mega_advance_replay.py check" in log and "--next-case next" in log
+    assert "--samples" not in log
