@@ -3,6 +3,46 @@
 import struct
 
 
+def count_slot(dst, expert):
+    """Proposed B64 count word within one 128-word source slice, CPU model only."""
+    if type(dst) is not int or type(expert) is not int or not (0 <= dst < 8 and 0 <= expert < 48):
+        raise ValueError("invalid destination or expert")
+    # 48 experts per destination, 32 per sender. The boundary falls at
+    # 32 on even destinations and 16 on odd ones. Leave 32 unused words
+    # between senders and at least 32 before the next source slice.
+    word = expert + 16 * (dst & 1)
+    return word + (word & 32)
+
+
+def sector_geometry(base_mod_128, *, isolated):
+    """Enumerate one non-LL EP8 layer. Count locations, not traffic or lost writes."""
+    if type(base_mod_128) is not int or base_mod_128 not in (0, 32, 64, 96):
+        raise ValueError("expected a 32-byte aligned base")
+    sectors, addresses, nonempty = {}, set(), {}
+    for dst in range(8):
+        for source in range(8):
+            for expert in range(48):
+                slot = count_slot(dst, expert) if isolated else expert
+                address = 33024 + base_mod_128 + 512 * source + 4 * slot
+                if not 0 <= slot < 128 or (dst, address) in addresses:
+                    raise ValueError("count outside source slice or duplicate")
+                addresses.add((dst, address))
+                sector = dst, address // 128
+                sender = source, (48 * dst + expert) // 32
+                sectors.setdefault(sector, []).append(sender)
+                if synthetic_l0_count(dst, source, expert):
+                    nonempty[sector] = nonempty.get(sector, 0) + 1
+    shared = [key for key, writers in sectors.items() if len(set(writers)) > 1]
+    return dict(
+        words=len(addresses),
+        sectors=len(sectors),
+        sender_sector_pairs=sum(len(set(s)) for s in sectors.values()),
+        shared_sectors=len(shared),
+        shared_words=sum(len(sectors[key]) for key in shared),
+        synthetic_l0_nonempty_shared=sum(nonempty.get(key, 0) for key in shared),
+    )
+
+
 def classify(*, dst, source, local_expert, core):
     """Classify an existing non-LL line-412 observation in the B64 specialization."""
     for value, limit in ((dst, 8), (source, 8), (local_expert, 48), (core, 32)):
@@ -84,3 +124,19 @@ def audit(model):
         "records": 40,
         "all_roots_aligned_128": all(start % 128 == 0 for start, _ in spans),
     }
+
+
+if __name__ == "__main__":
+    import json
+
+    for residue in (0, 32, 64, 96):
+        print(
+            json.dumps(
+                dict(
+                    scope="host_geometry_only",
+                    base_mod_128=residue,
+                    original=sector_geometry(residue, isolated=False),
+                    isolated=sector_geometry(residue, isolated=True),
+                )
+            )
+        )

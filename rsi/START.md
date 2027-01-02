@@ -103,12 +103,13 @@ python3 rsi/loop.py status --state rsi/run-backbone-v12
 ## v12 主任务
 
 - **先打通 40 层 Megakernel**　按[设备母版与整图对照](../docs/V12.md#ep8-backbone-control)执行。对照 TPOT41 SuperKernel B 的层循环和状态交接，保留 Mega 的 B64、TP1、EP8、W4A4 与现场合编修复。直接沿用原生设备函数，保留布局校验，不另排独立 MegaMoE 或 stage 测试。只认已通过的整图产物为正确性基线。
-- **第六轮 EP8 计数与归并等待**　保留在途 pipe 和[已约定的单变量偏移检查](../docs/V12.md#ep8-progress)。保留原始索引和 epoch 等待，diag-03 至 05 仅作诊断记录。已有结果不重跑，不为进度字段另开试验。
+- **第七轮现场优先项**　按[复核](https://github.com/raindaywhu/Mega/issues/1#issuecomment-8307658308)和[首层隔离诊断](../docs/V12.md#ep8-round7)使用已有预算。整图打印缺失，先以独立拷贝检查替代重复打印。正常结束后才汇总 96 个发送核及 768 项，缺报、冲突或差异就停。若已有结果直接复用。保持本地 6f4e28f、原始索引和 388，不绕过超时，不叠加清零改动。
+- **TPOT41 主干候选**　[770c535](https://github.com/raindaywhu/Mega/blob/770c5352b06c1c7e17d63eb2932502894ef65adf/docs/TPOT41_B64.md) 使用锁定源码生成层表、循环和五路交接。该版本已显式标注入口地址空间并增加描述符偏移检查，仍需保留现场合编和动态 UB 修复。留在独立分支，仅供同一合编修复树的隔离移植。当前可以离线检查，不能将这次改动混入偏移诊断。后续用同配置的原 Mega grid 作对照，核实回执的 tpot41_target。没有整图通过证据前不替换现场版本。
 - **缺少全层通过版本**　偏移一致后仍需区分外层流水和 EP8 内部故障时，才在独立副本中使用同一修复树的 v9 grid 档。v12 base 仍有流水。保留原预算及设备准入，不在已有实验中切档。grid 同样停在 412 就检查同层计数发布，若通过先冻结该档做真实权重逐层对照，避免先扫性能矩阵。已有通过版本无需回退。
 - **计数之后的 AIV1 容量**　先用已有产物离线核对[提前归并容量和独立候选 b834531](../docs/V12.md#pod-reduce-ub)。看 `active_layout`，不能用可用 UB 代替启动分配。此候选只改变提前归并分块，尚未上板。保持在途偏移和 412 实验单变量，禁止把此候选混入计数诊断。
 - **原始路由越界**　若偏移已核对且首错指向 ec334 的返回写或拉取地址，按[路由编号回放与三处检查](../docs/V12.md#ep8-route-word)分流。仅在原预算内单独验证诊断候选，保留原始值。若先卡在 412，继续计数排查。
 - **初始化顺序候选**　仅在原偏移对照通过、证据仍指向 388 的初始化顺序时，参照[发送核初始化返回槽](../docs/V12.md#ep8-owner-init)在独立副本验证。保留在测树，禁止与偏移探针或 diag-05 叠加。候选产物的离线交接加 `--owner-init`，旧版照常。
-- **接收清零候选**　先用已有日志核对[计数区间分布](../docs/V12.md#ep8-deferred-clear)。仅当偏移和索引通过、已证实责任核发布、首错仍集中在双发送核区间时，才在原预算内独立验证 825b2d5。保留 388，不与初始化候选或其他诊断叠加。
+- **计数收发候选**　先保留第七轮偏移与发布诊断。若已证实原始索引、偏移、128 B 对齐及同层责任核发布，且首错集中在双发送核区间，优先单独验证[发送核隔离布局](../docs/V12.md#ep8-count-slots)。已有[延期清零对照](../docs/V12.md#ep8-deferred-clear)在途则先复用结果。两者不叠加，保留 388 和现场修复，不追加预算。
 - **第五轮 EP8 计数等待**　若仍停在 [v12-ep8-pipe-03](https://github.com/raindaywhu/Mega/issues/1#issuecomment-8304346354)，保留越过 ec341 的现场组合，按[收发地址与等待分类](../docs/V12.md#ep8-counts)核对。若尚无等价探针，可在独立诊断树参考[首层偏移对照](../docs/V12.md#l0-offsets)，只用原预算，不叠加实验。下列旧故障只供回归定位。不要为工具更新切换在测工作树或重跑旧失败版本。
 - **同步修复后首错 ec341**　现场已有等价方案时不重复改动。保留现场合编、AIV 发送修复及 pipe 配置，只验证在线 TopK 暂存布局。先按 [UB 检查与独立候选](../docs/V12.md#online-ub) 核对主机排序、重编产物的可用量及启动分配。容量不足不上板。通过后在原授权内先验证首个前向及五项重入，若再失败只报最早分歧，暂停矩阵。
 - **Flash 地址核对**　沿用同一产物做[只读布局对照](../docs/V12.md#flash-ub)。确认动态 UB 查询值与 Flash 手写指针是否同一地址基准，尤其核对 L0/L1 的高位访问。保持当前在线 Top512 单变量实验，不同时改 Flash 或增加设备轮次。
@@ -117,6 +118,7 @@ python3 rsi/loop.py status --state rsi/run-backbone-v12
 - 依据 Ascend C 3510 的 [arrive](https://asc.gitcode.com/api/SIMD-API/c_api/sync/inter_core_sync/asc_sync_inter_arrive.html) 与 [wait](https://asc.gitcode.com/api/SIMD-API/c_api/sync/inter_core_sync/asc_sync_inter_wait.html) 约束，AIV 的 inter-arrive 可选 MTE2、MTE3、V，不能用 S。inter-wait 可以用 S。检查器只筛直接写出的 `asc_sync_inter_arrive(PIPE_S, …)`，包括未激活分支，不展开宏、不判定别名、核类型或可见性。核对实际加载的二进制，按活跃分支和相同 flag 检查到达及等待指令。不要以全文件的指令总数推断已配对。同步超时先确认设备健康、进程退出和资源授权，保留当前候选的诊断证据。
 - 在独立工作树重新生成设备包。执行 python3 rsi/mpmd.py mega/target40/mpmd.json v12-pipe。确认全部离线回归包含固定上游和 v12 延迟生产者测试。合编 csrc/backbone40.asc，默认 pipe。检查 preflight、v12_smoke 与首个真实失败，不通过减层、切换诊断入口或放松精度推进。
 - 在已分配且与控制器错开的独占八卡时段，先验证单档 `pipe` 的 EP8 五项重入。同步修复期间即可并行准备原生同一步的八份快照，在 CPU 上运行 [weight_step.sh check](../docs/V12.md#ep8-weight-step)。路由采集在每层额外执行 `join_grid()`，也要核对这条分支的 AIV 到达指令。设备由总控串行调度。超时先确认所有进程及设备状态，开发子会话只修改隔离目录中的候选及新增测试。
+- 同一批快照齐备后可在独立 main 工作树做 [CPU 跨层状态回放](../docs/V12.md#ep8-hc-replay)。复用已有 Wo 和 MoE 输出，核对 HC、Engram、Gate 和 L39。只报覆盖标志、误差摘要或首个差异。无需为可选检查点重采，不占设备时段，不改变 412 排查次序。
 - 第一份真实耗时优先于全档扫描。五项重入通过后，快照齐备就先跑[已通过档位的 golden 和无采集计时](../docs/V12.md#ep8-weight-step)。在下一次构建前保留同一份产物。只回传候选 SHA、二进制短摘要、实际上下文范围、样本数、逐层校验结果、八卡 `ep8_wall` 均值及 P50/P95、`launch_skew` 和 `max_rank_event` P50/P95，注明单位与固定步回放。失败时回传第一个差异或缺少的导出字段。不要为此追加预算。
 - 已有同批次相邻两步原生快照时，在独立工具工作树做 [CPU 交接检查](../docs/V12.md#ep8-advance-check)。单步 golden 通过并保留首份无采集计时后，在原预算内用 [advance 两步精度回放](../docs/V12.md#ep8-advance-replay)保留前一步设备缓存，逐步对照。只回传覆盖计数、两步最大最终相对误差或首次失败的步号、rank、层和字段。只有一份快照时继续单步主线，不为等第二步推迟首次计时。
 - 按 docs/V12.md 逐项核对。Wv→O 先查本组两半的 MidStored、首块直送、环形 1/2/4/8/16 覆盖和槽位代际。QA 查两次 K 发布、4 个 M16 分片的数据和 MX、两种 N 波及本地 14 号事件。Flash→Wv 查 L1 四槽的延迟归还、K 顺序、额外 L1→L0B 搬运和 AIV 反压。核对跨步旧标记、真实首块时间线及所有权重请求。
