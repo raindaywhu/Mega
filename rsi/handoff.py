@@ -17,11 +17,17 @@ else:
 # The four waits can all end in the same trap. Attribute a wait only to its
 # own diagnostic, never to an error code, PC or adjacent rank's output.
 SOURCE_COUNT = rb"MegaMoE source count timeout:(?![ \t]*core=%)"
+LOCAL_WAIT = rb"MegaMoE local wait timeout:(?![ \t]*rank=%)"
+PEER_WAIT = rb"MegaMoE peer wait timeout:(?![ \t]*rank=%)"
 # Return fixed labels only, never matches, state feedback, paths or arbitrary status text.
 SIGNALS = {
     "507014": rb"(?<![0-9a-f])507014(?![0-9a-f])",
     "507011": rb"(?<![0-9a-f])507011(?![0-9a-f])",
     "507015": rb"(?<![0-9a-f])507015(?![0-9a-f])",
+    "EC286": rb"\bec286\b",
+    "EC334": rb"\bec334\b",
+    "POD_LOCAL_WAIT": LOCAL_WAIT,
+    "POD_PEER_WAIT": PEER_WAIT,
     "EC341": rb"\bec341\b",
     "EC355": rb"\bec355\b",
     "VEC_ERR_GM_ADDR_OVFL_T0": rb"\bVEC_ERR_GM_ADDR_OVFL_T0\b",
@@ -45,6 +51,28 @@ STATIC_FAIL DUPLICATE NO_CHANGE REVIEW_DEFERRED SEARCH_PROGRESS SEARCH_BETTER SE
 
 def signals(data):
     return {key for key, pattern in SIGNALS.items() if re.search(pattern, data, re.I)}
+
+
+def scalar_waits(data):
+    """Count diagnostics, not cores. Several predicates share the local timeout printer."""
+    local = sum(1 for _ in re.finditer(LOCAL_WAIT, data, re.I))
+    peer = sum(1 for _ in re.finditer(PEER_WAIT, data, re.I))
+    fields = re.compile(
+        rb"^(?:\[rank([0-7])\]:[ \t]*)?"
+        + PEER_WAIT
+        + rb" rank=([0-7]) aiv=([0-9]|[1-5][0-9]|6[0-3]) peer=([0-7])"
+        + rb" prefix=0x[0-9a-f]{1,16} wait_done=([01])[ \t]*\r?$",
+        re.M | re.I,
+    )
+    summary = dict(local_unspecified=local, reduce_poll=0, final_peer=0, peer_unknown=peer)
+    for match in fields.finditer(data):
+        tag, rank, aiv, other, done = match.groups()
+        # With 64 AIVs and 8 ranks, a final wait is owned by aiv == peer.
+        if (tag is not None and tag != rank) or (done == b"1" and aiv != other):
+            continue
+        summary["peer_unknown"] -= 1
+        summary["final_peer" if done == b"1" else "reduce_poll"] += 1
+    return summary
 
 
 def offset_probe(data):
@@ -177,6 +205,8 @@ def trial(root):
                 extra["build_sha256_prefixes"] = recorded_build(data)
                 if data.find(b"MEGA_L0_OFFSETS") >= 0:
                     extra["l0_offsets"] = offset_probe(data)
+                if hints & {"POD_LOCAL_WAIT", "POD_PEER_WAIT"}:
+                    extra["scalar_waits"] = scalar_waits(data)
                 if "POD_SOURCE_COUNT" in hints:
                     extra["source_count_waits"] = count_waits(data)
     return dict(

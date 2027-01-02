@@ -219,3 +219,34 @@ def test_l0_offsets_one_forward(tmp_path):
         assert run(lines + [bad]) == dict(ok, status="INCOMPLETE", malformed=1)
     assert run(["private"], "SNAPSHOT_ONLY") is None
     assert run(lines + ["EC355"]) == ok
+
+
+def test_ep8_scalar_waits(tmp_path):
+    (tmp_path / "commit").write_text("c" * 40)
+    path = tmp_path / "output.log"
+    path.write_bytes(b"ec334 EC286\n")
+    snap = handoff.snapshot(run=tmp_path)
+    assert snap["check"] == "REVIEW_DEVICE"
+    assert snap["manual_ep8"]["device_signals"] == ["EC286", "EC334"]
+    assert "scalar_waits" not in snap["manual_ep8"]
+    assert not handoff.signals(b"MegaMoE peer wait timeout: rank=%u\nMegaMoE local wait timeout: rank=%u")
+    peer = b"MegaMoE peer wait timeout: rank=4 aiv=7 peer=7 prefix=0xdeadbeef wait_done="
+    path.write_bytes(
+        b"MegaMoE local wait timeout: rank=5 core=20\n"
+        b"[rank4]: " + peer + b"1\r\n" + peer + b"0\n"
+        b"[rank5]: "
+        + peer
+        + b"0\n"
+        + peer.replace(b"aiv=7", b"aiv=63")
+        + b"1\n"
+        + peer
+        + b"0 private\n"
+        + peer
+        + b"1\n"
+    )
+    snap = handoff.snapshot(run=tmp_path)
+    assert snap["check"] == "REVIEW_DEVICE"
+    assert snap["manual_ep8"]["scalar_waits"] == dict(
+        local_unspecified=1, reduce_poll=1, final_peer=2, peer_unknown=3
+    )
+    assert all(x not in json.dumps(snap) for x in ("private", "deadbeef", "aiv=", "rank=", "peer="))
