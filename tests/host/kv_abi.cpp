@@ -12,9 +12,17 @@ int asc_get_block_idx() {return 0;}
 int asc_get_sub_block_id() {return 0;}
 struct dim3 {int x,y,z;};
 int calls[20], total, joins;
-template<auto VF, class... Args> void asc_vf_call(dim3 grid, Args...) {
+#ifdef MEGA_TPOT41_B64
+unsigned target_tails;
+void check_tail(const uint64_t*,unsigned,uint16_t*,uint16_t*,float*,float*,float*,float*);
+#endif
+template<auto VF, class... Args> void asc_vf_call(dim3 grid, Args... args) {
     assert(grid.x==256);
     using namespace mega::v41;
+#ifdef MEGA_TPOT41_B64
+    if constexpr (std::is_same_v<decltype(VF),decltype(&kv::backbone::collapse)>)
+        if constexpr (VF==&kv::backbone::collapse) check_tail(args...);
+#endif
     if constexpr (std::is_same_v<decltype(VF),decltype(&kv::produce)>) calls[total++]=2;
     else if constexpr (std::is_same_v<decltype(VF),decltype(&kv::select_rows)>) calls[total++]=4;
     else if constexpr (std::is_same_v<decltype(VF),decltype(&kv::consume)>) calls[total++]=6;

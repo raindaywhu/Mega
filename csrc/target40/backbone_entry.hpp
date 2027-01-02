@@ -28,16 +28,16 @@ __aicore__ inline void engram_project(kv::Table t,uintptr_t weight) {
     else project_b64<25600,6144>({{6144,t[EMB]},{6144,weight},{25600,t[EPROJ]}});
 }
 
-__aicore__ inline void pre_attention(const Record& rec,unsigned l,ResidualState src,uintptr_t x) {
+__aicore__ inline void pre_attention(const Record& rec,unsigned l,ResidualState src,uintptr_t x,unsigned engram) {
     const auto& a=rec.attn;
     const auto& q=a.layers[0].qkv;
     const auto& h=rec.expert.projection;
     auto t=a.table;
-    if (l==1 || l==14) {
-        if (l==1 || !MEGA_V9_AHEAD) {
+    if (engram<2) {
+        if (engram==0 || !MEGA_V9_AHEAD) {
             if ASC_IS_AIV {
                 auto* scratch=reinterpret_cast<__ubuf__ unsigned*>(1024);
-                asc_vf_call<lookup>(dim3(256,1,1),t,row_id(),unsigned(l==14),scratch);
+                asc_vf_call<lookup>(dim3(256,1,1),t,row_id(),engram,scratch);
                 if constexpr (MEGA_V9_AHEAD) {
                     asc_sync_pipe(PIPE_ALL);
                     asc_vf_call<lookup>(dim3(256,1,1),rec.future_table,row_id(),1u,scratch);
@@ -75,17 +75,17 @@ __aicore__ inline void pre_attention(const Record& rec,unsigned l,ResidualState 
     }
 }
 
-__aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial) {
+__aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial,unsigned source) {
     auto t=a.table;
     auto s=a.score;
     const auto& q=a.layers[0].qkv;
     unsigned pitch=a.p.stride_extra_kv_block, stride=s.logits.stride_outer;
-    bool online=l<20 || (MEGA_V9_PEAKS && l==20);
+    bool online=source==2 || (MEGA_V9_PEAKS && source==1);
     // QKV and projection read the same normalized source. Their outputs
     // are disjoint. Only local scratch/events are recycled here.
     v9::edge<v9::Team>();
-    if (l<20) c2_b64(a.c2);
-    else if (l==20) project_b64<544,5120>(a.c2);
+    if (source==2) c2_b64(a.c2);
+    else if (source==1) project_b64<544,5120>(a.c2);
     else project_b64<32,5120>(a.c2);
     // Indexed Q and SWA were handed to both local AIVs by Team.
     // The projected rows are stored by the mixed GEMM's AIV epilogue.
@@ -96,19 +96,19 @@ __aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial
         if (online) asc_vf_call<kv::online::clear>(dim3(256,1,1),partial,row_id());
         auto* proj=reinterpret_cast<__gm__ const float*>(a.c2.projection.addr);
         auto* query=reinterpret_cast<__gm__ const uint16_t*>(q.q);
-        if (l<20)
+        if (source==2)
             asc_vf_call<kv::publish_row>(dim3(256,1,1),t,row_id(),s.table_stride,pitch,
                 unsigned(s.page_bytes),q.eps_hi,scratch,proj,query,q.cos_sin,q.positions);
         else
             asc_vf_call<index_row>(dim3(256,1,1),t,row_id(),s.table_stride,pitch,unsigned(s.page_bytes),
-                proj,query,q.cos_sin,q.positions,l==20,scratch);
+                proj,query,q.cos_sin,q.positions,source==1,scratch);
     }
     v9::edge<v9::Vector>();
     if (online) {
-        auto* peaks=l==20 ? reinterpret_cast<__gm__ uint16_t*>(s.logits.addr) : nullptr;
+        auto* peaks=source==1 ? reinterpret_cast<__gm__ uint16_t*>(s.logits.addr) : nullptr;
         s.logits.addr=reinterpret_cast<uintptr_t>(partial);
         index_score_online(s,peaks);
-    } else if (l==20) index_score<true,64,false>(s);
+    } else if (source==1) index_score<true,64,false>(s);
     else if (l==24) sparse_b64<true>(s,t);
     else sparse_b64<false>(s,t);
     v9::edge<v9::Vector>();
@@ -118,10 +118,10 @@ __aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial
         const unsigned b=MEGA_V9_SYNC==0 ? row_id() : v9::flash_row(asc_get_block_idx(),asc_get_sub_block_id());
         if (online)
             asc_vf_call<kv::online::finish>(dim3(256,1,1),t,b,s.table_stride,partial,work);
-        else if (l==20)
+        else if (source==1)
             asc_vf_call<kv::select_lean>(dim3(256,1,1),t,b,s.table_stride,pitch,stride,tmp);
         else asc_vf_call<restore>(dim3(256,1,1),t,b,s.table_stride,stride,tmp);
-        if (l==20) {
+        if (source==1) {
             asc_sync_pipe(PIPE_ALL);
             asc_vf_call<candidates>(dim3(256,1,1),t,b,s.table_stride,stride,work,online);
         }
@@ -129,18 +129,11 @@ __aicore__ inline void refresh(const AttentionPair& a,unsigned l,Partial partial
     v9::edge<v9::Team>();
 }
 
-__aicore__ inline void layer_attention(const AttentionPair& a,unsigned l,Partial partial) {
+inline bool indexed(unsigned l) { return l==2 || l==8 || l==14 || (l>=20 && !(l%4)); }
+
+__aicore__ inline void finish_attention(const AttentionPair& a,unsigned l) {
     const auto& z=a.layers[0];
     auto* slots=reinterpret_cast<v10::Slots>(a.table[kv::READ_IDS]);
-    if (l==2 || l==8 || l==14 || (l>=20 && !(l%4))) {
-        qkv_index_b64(z.qkv,slots,l+1);
-        refresh(a,l,partial);
-    } else {
-        qkv_b64(z.qkv,slots,l+1);
-        // SWA for rows 2g and 2g+1 is private to team g. Q head waves
-        // are acquired inside the first Flash load, never by the gather.
-        v9::edge<MEGA_V10_Q ? v9::Heads : v9::Grid>();
-    }
     flash_stage_b64(a.p,a.aux,slots,l+1);
     v9::edge<MEGA_V10_W ? v9::Scales : v9::Grid>();
     wo_stage_b64(a.p,z.wo,slots,l+1);
@@ -148,6 +141,26 @@ __aicore__ inline void layer_attention(const AttentionPair& a,unsigned l,Partial
         v10::publish_output(slots,l+1);
         v9::edge<v9::OutputCols>();
     } else v9::edge<v9::Cube>();
+}
+
+#ifdef MEGA_TPOT41_B64
+#include "target40/tpot41_b64.hpp"
+constexpr unsigned RecordStride=sizeof(Frame);
+#else
+constexpr unsigned RecordStride=sizeof(Record);
+__aicore__ inline void layer_attention(const AttentionPair& a,unsigned l,Partial partial) {
+    const auto& z=a.layers[0];
+    auto* slots=reinterpret_cast<v10::Slots>(a.table[kv::READ_IDS]);
+    if (l==2 || l==8 || l==14 || (l>=20 && !(l%4))) {
+        qkv_index_b64(z.qkv,slots,l+1);
+        refresh(a,l,partial,l<20 ? 2 : l==20 ? 1 : 0);
+    } else {
+        qkv_b64(z.qkv,slots,l+1);
+        // SWA for rows 2g and 2g+1 is private to team g. Q head waves
+        // are acquired inside the first Flash load, never by the gather.
+        v9::edge<MEGA_V10_Q ? v9::Heads : v9::Grid>();
+    }
+    finish_attention(a,l);
 }
 
 __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial partial) {
@@ -168,7 +181,7 @@ __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial par
             if constexpr (MEGA_V11_HC==2 || MEGA_V11_QKV==2) v11::reset(ready);
             if constexpr (MEGA_V12_WO==2 || MEGA_V12_QA) v12::reset(ready);
         }
-        pre_attention(rec,l,state,x);
+        pre_attention(rec,l,state,x,l==1 ? 0u : l==14 ? 1u : ~0u);
         layer_attention(rec.attn,l,partial);
         const auto& e=rec.expert;
         run_expert(e,e.projection.next,reinterpret_cast<uintptr_t>(rec.attn.layers[0].wo.y),
@@ -187,14 +200,18 @@ __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial par
     }
 }
 
+#endif
+
 // One row = KV+extensions, projection buffers, expert buffers, then initial
 // state, zero, Engram weight and device mirror. Fixed page pitches enable
 // direct FIRST/REUSE on the verified sparse-MQA specialization.
 constexpr unsigned Columns=EXTRA_COUNT+30+35+7;
-inline bool indexed(unsigned l) { return l==2 || l==8 || l==14 || (l>=20 && !(l%4)); }
 } // namespace mega::v41::full
 
 // Report the settings baked into this binary, independently of shell variables.
+#ifdef MEGA_TPOT41_B64
+extern "C" const char* mega_tpot41_revision() { return MEGA_TPOT41_REVISION; }
+#endif
 extern "C" unsigned mega_v12_policy() {
     return MEGA_V12_WO*100+MEGA_V12_QA*10+MEGA_V12_LEAD;
 }
@@ -207,13 +224,13 @@ extern "C" unsigned mega_v10_policy() {
 extern "C" unsigned mega_v9_policy() {
     return MEGA_V9_SYNC*100+MEGA_V9_PEAKS*10+MEGA_V9_AHEAD;
 }
-extern "C" unsigned mega_record_bytes() { return sizeof(mega::v41::full::Record); }
+extern "C" unsigned mega_record_bytes() { return mega::v41::full::RecordStride; }
 extern "C" int mega_pack40(uintptr_t* rows,unsigned cols,unsigned rank,unsigned pages,
                             unsigned stride,void* out,unsigned bytes) {
     using namespace mega::v41;
     using namespace full;
     if (!rows || (cols!=Columns && cols!=Columns+2) || rank>=8 || !pages || pages>8192 || stride%512 ||
-        stride<pages*64 || !out || bytes!=40*sizeof(Record)) return -1;
+        stride<pages*64 || !out || bytes!=40*RecordStride) return -1;
     for (unsigned l=0;l<40;++l) {
         auto* t=rows+l*cols;
         for (unsigned j=0;j<cols;++j) if (!t[j] || t[j]%32) return -2;
@@ -256,15 +273,25 @@ extern "C" int mega_pack40(uintptr_t* rows,unsigned cols,unsigned rank,unsigned 
         Record rec{a,bind_expert(v,rank),{tail[0],tail[1],tail[2],tail[3]},tail[4],tail[5],
                    cols==Columns ? 0 : tail[7],cols==Columns ? 0 : tail[8],
                    l==1 ? reinterpret_cast<kv::Table>(future[6]) : nullptr,l==1 ? future[5] : 0};
-        __builtin_memcpy(static_cast<uint8_t*>(out)+l*sizeof(Record),&rec,sizeof(Record));
+        auto* dst=static_cast<uint8_t*>(out)+l*RecordStride;
+#ifdef MEGA_TPOT41_B64
+        const auto meta=target_meta(l);
+        __builtin_memset(dst,0,RecordStride);
+        __builtin_memcpy(dst,&meta,sizeof(meta));
+        dst+=__builtin_offsetof(Frame,rec);
+#endif
+        __builtin_memcpy(dst,&rec,sizeof(Record));
     }
     return 0;
 }
 extern "C" int mega_backbone40(uint32_t* records,unsigned bytes,uint64_t* partial,unsigned size,
                                aclrtStream stream) {
     using namespace mega::v41;
-    if (!records || !partial || bytes!=40*sizeof(full::Record) || size!=kv::online::Bytes ||
+    if (!records || !partial || bytes!=40*full::RecordStride || size!=kv::online::Bytes ||
         (reinterpret_cast<uintptr_t>(records)|reinterpret_cast<uintptr_t>(partial))%32) return -1;
+#ifdef MEGA_TPOT41_B64
+    if (reinterpret_cast<uintptr_t>(records)%64) return -2;
+#endif
     mega::v41::full::decode40<<<32,0,stream>>>(records,partial);
     return static_cast<int>(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL));
 }

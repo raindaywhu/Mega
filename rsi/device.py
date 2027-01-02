@@ -1229,6 +1229,16 @@ def main():
                 source = f"build/reuse/{name}.asc" if name == "select_probe" else f"csrc/{name}.asc"
                 command = remote.build_args(Path(root), source, tmp, reuse=True)
                 if name == "backbone40":
+                    if os.getenv("MEGA_TPOT41_B64") == "1":
+                        if __package__:
+                            from . import tpot41
+                        else:
+                            import tpot41
+                        if not os.getenv("MEGA_TPOT41_SRC"):
+                            parser.error("TPOT41 requires a pinned local source tree")
+                        tpot41.generate(Path(os.environ["MEGA_TPOT41_SRC"]), args.out.parent / "tp41")
+                        command[1:1] = ["-DMEGA_TPOT41_B64", "-Ibuild"]
+                        print("TPOT41 target B64", tpot41.REVISION, flush=True)
                     for var, default, values in (
                         ("MEGA_V12_WO", "2", ("0", "1", "2")),
                         ("MEGA_V12_QA", "1", ("0", "1", "2")),

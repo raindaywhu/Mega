@@ -64,11 +64,21 @@ def validate(mode, records, binary):
         )
     ):
         raise ValueError("invalid v12 policy")
+    target = first.get("tpot41_target")
+    if target is not None:
+        if __package__:
+            from .tpot41 import REVISION
+        else:
+            from tpot41 import REVISION
+        if target != REVISION or any(not p or any(p.values()) for p in (schedule, tiles, inner, pipeline)):
+            raise ValueError("invalid TPOT41 target or non-grid policy")
     samples = first.get("event_us", [])
     if not isinstance(samples, list) or (samples and (not smoke or tiles is None or len(samples) > 99)):
         raise ValueError("invalid timing evidence")
     routes_checked = cache_rows_checked = False
     for rank, r in enumerate(records):
+        if r.get("tpot41_target") != target:
+            raise ValueError("mixed TPOT41 targets")
         if r.get("pipeline") != pipeline:
             raise ValueError("mixed v12 policies")
         if r.get("inner") != inner:
@@ -141,6 +151,7 @@ def validate(mode, records, binary):
         pages=first["pages"],
         roots=first["roots"],
         sparse_policy=first["sparse_policy"],
+        tpot41_target=target,
         schedule=schedule,
         tiles=tiles,
         inner=inner,

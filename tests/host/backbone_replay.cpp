@@ -4,7 +4,25 @@ extern "C" void replay40(uintptr_t* data,unsigned cols,unsigned r,uint32_t* pack
     for (auto& i:scope) i=0;
     rows=data; width=cols; rank=r;
     layer=total=joins=exps=gates=projections=online_count=first_count=reuses=engram=full_c1=refreshes=0;
+#ifdef MEGA_TPOT41_B64
+    target_tails=0;
+    assert(mega_backbone40(packed+8,bytes,partial,kv::online::Bytes,nullptr)==-2);
+    for (unsigned l=0;l<40;++l) {
+        const auto& m=reinterpret_cast<const full::Frame*>(packed)[l].meta;
+        assert(m.desc_ptr==l*mega_record_bytes()+64);
+        bool c2=l==2 || l==8 || l==14;
+        assert(m.is_indexed==(c2 || l==20 || l==24 || l==28 || l==32 || l==36));
+        assert(m.source==(c2 ? 2 : l==20 ? 1 : 0));
+        assert(m.merge_mode==(!l ? 0 : (l==1 || l==14) ? 2 : 1));
+        assert(m.engram_idx==(l==1 ? 0u : l==14 ? 1u : ~0u));
+        assert(m.tail_idx==(l==2 ? 0u : l==8 ? 1u : l==14 ? 2u : ~0u));
+        assert(!m.l0_lut_ptr && m.tap_offset==~0u);
+    }
+#endif
     assert(mega_backbone40(packed,bytes,partial,kv::online::Bytes,nullptr)==0);
+#ifdef MEGA_TPOT41_B64
+    assert(target_tails==1);
+#endif
     assert(layer==40 && exps==40 && gates==40 && projections==40 && online_count==3);
     assert(first_count==1 && reuses==3 && engram==2 && full_c1==1 && refreshes==4);
     int captures=cols==128 ? 40 : 0;
@@ -36,3 +54,15 @@ extern "C" void replay40(uintptr_t* data,unsigned cols,unsigned r,uint32_t* pack
         assert(uintptr_t(p[l].extra_topk_length)==row(refresh)[kv::USED]);
     }
 }
+
+#ifdef MEGA_TPOT41_B64
+void check_tail(const uint64_t* table,unsigned b,uint16_t* h,uint16_t* x,
+                float* pre,float* post,float* comb,float*) {
+    using namespace mega::v41;
+    auto* v=expert(39);
+    assert(exps==40 && b==0 && uintptr_t(table)==v[41]);
+    assert(uintptr_t(h)==v[19] && uintptr_t(x)==v[10]);
+    assert(uintptr_t(pre)==v[20] && uintptr_t(post)==v[21] && uintptr_t(comb)==v[22]);
+    ++target_tails;
+}
+#endif

@@ -495,8 +495,13 @@ extern "C" int walk(uint32_t *n,uint32_t *meta,int *owners){
     ],
 )
 def test_backbone_host_abi(package, tmp_path, policy):
+    replay_backbone(package, tmp_path, policy)
+
+
+def replay_backbone(package, tmp_path, policy, *, tpot=False):
     folder = ROOT / "csrc/target40"
-    (tmp_path / "backbone.cpp").write_text(pair_source(package, tmp_path, True))
+    prefix = "#define MEGA_TPOT41_B64\n#define __schedmode__(i)\n" if tpot else ""
+    (tmp_path / "backbone.cpp").write_text(prefix + pair_source(package, tmp_path, True))
     subprocess.run(
         [
             "g++",
@@ -567,6 +572,8 @@ def test_backbone_host_abi(package, tmp_path, policy):
 from mega.check_backbone import replay_host
 path = {str(tmp_path / "backbone.so")!r}
 lib = ctypes.CDLL(path)
+from rsi.tpot41 import loaded_revision, REVISION
+assert loaded_revision(lib, "{int(tpot)}") == (REVISION if {tpot} else None)
 assert lib.mega_v12_policy() == {policy[9] * 100 + policy[10] * 10 + policy[11] if len(policy) > 9 else 0}
 assert lib.mega_v11_policy() == {policy[6] * 100 + policy[7] * 10 + policy[8] if len(policy) > 6 else 0}
 assert lib.mega_v10_policy() == {q * 1000 + w * 10 + hc}

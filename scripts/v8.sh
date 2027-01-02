@@ -46,6 +46,15 @@ fi
 if [[ -z ${MEGA_V10_PROFILE:-} ]]; then
     export MEGA_V10_Q=0 MEGA_V10_W=0 MEGA_V10_HC=0 MEGA_V10_SAMPLES=0
 fi
+if [[ ${MEGA_TPOT41_B64:-0} == 1 ]]; then
+    [[ $label == v9-grid && -n ${MEGA_TPOT41_SRC:-} ]] || {
+        echo 'TPOT41 requires v9 grid and a pinned local source tree' >&2
+        exit 2
+    }
+    label=tpot41-b64
+elif [[ ${MEGA_TPOT41_B64:-0} != 0 ]]; then
+    exit 2
+fi
 log=$(mktemp -d "results/$label-$mode-XXXXXXXX")
 echo "Output $log"
 exec > >(tee "$log/output.log") 2>&1

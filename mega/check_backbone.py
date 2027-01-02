@@ -294,6 +294,9 @@ def run(mode, folder):
         capture=data is not None,
         paired=policy == "paired",
     )
+    from rsi.tpot41 import loaded_revision
+
+    target_revision = loaded_revision(model.lib, os.getenv("MEGA_TPOT41_B64", "0"))
     policy12 = model.lib.mega_v12_policy()
     pipeline = dict(wo=policy12 // 100, qa=policy12 // 10 % 10, lead=policy12 % 10)
     for k, v in pipeline.items():
@@ -443,6 +446,7 @@ def run(mode, folder):
             rank=rank,
             synthetic=data is None,
             sparse_policy=policy,
+            tpot41_target=target_revision,
             schedule=schedule,
             tiles=tiles,
             inner=inner,
