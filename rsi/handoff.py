@@ -9,9 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
-    from .check_ep8_counts import classify
+    from .check_ep8_counts import classify, synthetic_l0_count
 else:
-    from check_ep8_counts import classify
+    from check_ep8_counts import classify, synthetic_l0_count
 
 
 # The four waits can all end in the same trap. Attribute a wait only to its
@@ -122,7 +122,7 @@ def count_waits(data, *, owner_init=False):
     return _count_reports(data, owner_init=owner_init)["source_count_waits"]
 
 
-def _count_reports(data, *, owner_init):
+def _count_reports(data, *, owner_init, fixture_l0=False):
     """Keep the original message summary independent of conditional sector geometry."""
     # POD prints the source but omits the destination. Only accept an explicit
     # same-line worker prefix in the single-node rank == LOCAL_RANK harness.
@@ -158,16 +158,16 @@ def _count_reports(data, *, owner_init):
         else:
             single_messages += 1
             single.add(key)
-        if owner_init:
-            # Distinct coordinates in this capture, not counts of lost messages.
-            senders.add((source, sender))
+        if owner_init or fixture_l0:
             words.add((source, dst, expert))
+        if owner_init:
+            senders.add((source, sender))
         else:
             summary["sender_bypasses_epoch"] += not path["sender_waits_epoch"]
             summary["receiver_passed_epoch"] += path["receiver_passed_local_epoch_wait"]
     if owner_init:
         summary.update(distinct_senders=len(senders), distinct_words=len(words))
-    return dict(
+    reports = dict(
         source_count_waits=summary,
         count_sectors_if_aligned=dict(
             split_messages=split_messages,
@@ -178,6 +178,14 @@ def _count_reports(data, *, owner_init):
             split_with_both_senders=sum(len(owners) == 2 for owners in split.values()),
         ),
     )
+    if fixture_l0:
+        active = sum(synthetic_l0_count(d, s, e) > 0 for s, d, e in words)
+        reports["if_synthetic_l0"] = dict(
+            distinct_expected_zero=len(words) - active,
+            distinct_expected_nonzero=active,
+            unknown_messages=summary["unknown"],
+        )
+    return reports
 
 
 def recorded_build(data):
@@ -231,7 +239,7 @@ def controller(root):
     )
 
 
-def trial(root, *, owner_init=False):
+def trial(root, *, owner_init=False, fixture_l0=False):
     # The manual v12 launcher tees the whole run. A short tail can lose the first failing rank.
     hints = set()
     extra = {"build_sha256_prefixes": None}
@@ -245,7 +253,7 @@ def trial(root, *, owner_init=False):
                 if hints & {"POD_LOCAL_WAIT", "POD_PEER_WAIT"}:
                     extra["scalar_waits"] = scalar_waits(data)
                 if "POD_SOURCE_COUNT" in hints:
-                    extra.update(_count_reports(data, owner_init=owner_init))
+                    extra.update(_count_reports(data, owner_init=owner_init, fixture_l0=fixture_l0))
     if owner_init:
         extra["owner_init_selected"] = True
         extra["unexpected_epoch_wait"] = "POD_LOCAL_EPOCH" in hints
@@ -258,12 +266,12 @@ def trial(root, *, owner_init=False):
     )
 
 
-def snapshot(state=None, run=None, *, owner_init=False):
+def snapshot(state=None, run=None, *, owner_init=False, fixture_l0=False):
     result = {}
     if state:
         result["controller"] = controller(state)
     if run:
-        result["manual_ep8"] = trial(run, owner_init=owner_init)
+        result["manual_ep8"] = trial(run, owner_init=owner_init, fixture_l0=fixture_l0)
     c = result.get("controller", {})
     if (
         any(part["device_signals"] for part in result.values())
@@ -290,13 +298,25 @@ def main():
         action="store_true",
         help="use only for the verified EP8 sender-owned initialization candidate",
     )
+    parser.add_argument(
+        "--fixture-l0",
+        action="store_true",
+        help="only for confirmed L0 waits in the unmodified synthetic backbone fixture",
+    )
     args = parser.parse_args()
+    if args.fixture_l0 and not args.run:
+        parser.error("--fixture-l0 requires --run")
     if args.owner_init and not args.run:
         parser.error("--owner-init requires --run")
     if not args.state and not args.run:
         parser.error("supply --state or --run")
     try:
-        print(json.dumps(snapshot(args.state, args.run, owner_init=args.owner_init), sort_keys=True))
+        print(
+            json.dumps(
+                snapshot(args.state, args.run, owner_init=args.owner_init, fixture_l0=args.fixture_l0),
+                sort_keys=True,
+            )
+        )
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         parser.exit(2, "Snapshot unavailable or inconsistent. Check locally before retrying.\n")
 

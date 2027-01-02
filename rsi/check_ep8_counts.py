@@ -18,6 +18,11 @@ def classify(*, dst, source, local_expert, core):
     }
 
 
+def synthetic_l0_count(dst, source, expert):
+    """Expected count at a validated coordinate of the unmodified synthetic L0 fixture."""
+    return 64 if expert < 6 and (source + expert) % 8 == dst else 0
+
+
 def audit(model):
     """Optional readback of a prepared Backbone40, before any rank launches.
 

@@ -356,3 +356,27 @@ def test_route_guard_sites_are_fixed_labels(tmp_path):
         b'printf("MEGA_EP8_ROUTE_OOB site=send\\n");\n'
         b"MEGA_EP8_ROUTE_OOB site=pull_extra\nMEGA_EP8_ROUTE_OOB site=other\n"
     )
+
+
+def test_synthetic_l0_is_explicit_and_deduplicated(tmp_path, monkeypatch, capsys):
+    (tmp_path / "commit").write_text("a" * 40)
+    lines = [
+        f"[rank{d}]: MegaMoE source count timeout: core={e % 32} expert={e} source={s}\n"
+        for d in range(8)
+        for s in range(8)
+        for e in range(48)
+    ]
+    (tmp_path / "output.log").write_text(
+        "".join(lines) + lines[0] + lines[-1] + "MegaMoE source count timeout: private\n"
+    )
+    assert "if_synthetic_l0" not in handoff.trial(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["handoff", "--run", str(tmp_path), "--fixture-l0"])
+    handoff.main()
+    printed = capsys.readouterr().out
+    assert "private" not in printed and "source=" not in printed
+    assert json.loads(printed)["manual_ep8"]["if_synthetic_l0"] == dict(
+        distinct_expected_zero=3024, distinct_expected_nonzero=48, unknown_messages=1
+    )
+    monkeypatch.setattr(sys, "argv", ["handoff", "--fixture-l0"])
+    with pytest.raises(SystemExit):
+        handoff.main()
