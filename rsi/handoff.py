@@ -112,7 +112,7 @@ def offset_probe(data):
     )
 
 
-def count_waits(data):
+def count_waits(data, *, owner_init=False):
     """Aggregate observed messages. Duplicated prints are not independent device failures."""
     # POD prints the source but omits the destination. Only accept an explicit
     # same-line worker prefix in the single-node rank == LOCAL_RANK harness.
@@ -123,13 +123,10 @@ def count_waits(data):
         re.M | re.I,
     )
     observations = sum(1 for _ in re.finditer(SOURCE_COUNT, data, re.I))
-    summary = dict(
-        messages=observations,
-        unknown=observations,
-        remote=0,
-        sender_bypasses_epoch=0,
-        receiver_passed_epoch=0,
-    )
+    summary = dict(messages=observations, unknown=observations, remote=0)
+    if not owner_init:
+        summary.update(sender_bypasses_epoch=0, receiver_passed_epoch=0)
+    senders, words = set(), set()
     for match in tagged.finditer(data):
         dst, core, expert, source = map(int, match.groups())
         try:
@@ -138,8 +135,15 @@ def count_waits(data):
             continue
         summary["unknown"] -= 1
         summary["remote"] += path["remote"]
-        summary["sender_bypasses_epoch"] += not path["sender_waits_epoch"]
-        summary["receiver_passed_epoch"] += path["receiver_passed_local_epoch_wait"]
+        if owner_init:
+            # Distinct coordinates in this capture, not counts of lost messages.
+            senders.add((source, (48 * dst + expert) // 32))
+            words.add((source, dst, expert))
+        else:
+            summary["sender_bypasses_epoch"] += not path["sender_waits_epoch"]
+            summary["receiver_passed_epoch"] += path["receiver_passed_local_epoch_wait"]
+    if owner_init:
+        summary.update(distinct_senders=len(senders), distinct_words=len(words))
     return summary
 
 
@@ -194,7 +198,7 @@ def controller(root):
     )
 
 
-def trial(root):
+def trial(root, *, owner_init=False):
     # The manual v12 launcher tees the whole run. A short tail can lose the first failing rank.
     hints = set()
     extra = {"build_sha256_prefixes": None}
@@ -208,7 +212,10 @@ def trial(root):
                 if hints & {"POD_LOCAL_WAIT", "POD_PEER_WAIT"}:
                     extra["scalar_waits"] = scalar_waits(data)
                 if "POD_SOURCE_COUNT" in hints:
-                    extra["source_count_waits"] = count_waits(data)
+                    extra["source_count_waits"] = count_waits(data, owner_init=owner_init)
+    if owner_init:
+        extra["owner_init_selected"] = True
+        extra["unexpected_epoch_wait"] = "POD_LOCAL_EPOCH" in hints
     return dict(
         commit=revision((root / "commit").read_text(encoding="ascii").strip()),
         rank_files=sum((root / f"rank{i}.json").is_file() for i in range(8)),
@@ -218,12 +225,12 @@ def trial(root):
     )
 
 
-def snapshot(state=None, run=None):
+def snapshot(state=None, run=None, *, owner_init=False):
     result = {}
     if state:
         result["controller"] = controller(state)
     if run:
-        result["manual_ep8"] = trial(run)
+        result["manual_ep8"] = trial(run, owner_init=owner_init)
     c = result.get("controller", {})
     if (
         any(part["device_signals"] for part in result.values())
@@ -245,11 +252,18 @@ def main():
     parser.add_argument(
         "--run", type=Path, help="local copy of a manual v12 EP8 or golden result directory"
     )
+    parser.add_argument(
+        "--owner-init",
+        action="store_true",
+        help="use only for the verified EP8 sender-owned initialization candidate",
+    )
     args = parser.parse_args()
+    if args.owner_init and not args.run:
+        parser.error("--owner-init requires --run")
     if not args.state and not args.run:
         parser.error("supply --state or --run")
     try:
-        print(json.dumps(snapshot(args.state, args.run), sort_keys=True))
+        print(json.dumps(snapshot(args.state, args.run, owner_init=args.owner_init), sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         parser.exit(2, "Snapshot unavailable or inconsistent. Check locally before retrying.\n")
 

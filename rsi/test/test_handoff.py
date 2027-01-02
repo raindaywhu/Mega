@@ -250,3 +250,49 @@ def test_ep8_scalar_waits(tmp_path):
         local_unspecified=1, reduce_poll=1, final_peer=2, peer_unknown=3
     )
     assert all(x not in json.dumps(snap) for x in ("private", "deadbeef", "aiv=", "rank=", "peer="))
+
+
+def test_owner_init_waits_are_not_legacy_epoch_evidence(tmp_path, monkeypatch, capsys):
+    (tmp_path / "commit").write_text("a" * 40)
+    first = b"[rank0]: MegaMoE source count timeout: core=0 expert=0 source=2\n"
+    # Same sender, different slot. A different destination can share that sender
+    # only if its global expert is still in the same 32-expert interval.
+    more = (
+        b"[rank0]: MegaMoE source count timeout: core=1 expert=1 source=2\n"
+        b"[rank0]: MegaMoE source count timeout: core=15 expert=47 source=2\n"
+        b"[rank1]: MegaMoE source count timeout: core=0 expert=0 source=2\n"
+        b"[rank0]: MegaMoE source count timeout: core=1 expert=1 source=0\n"
+        b"MegaMoE source count timeout: private\n"
+    )
+    path = tmp_path / "output.log"
+    path.write_bytes(first * 2 + more)
+    monkeypatch.setattr(sys, "argv", ["handoff", "--run", str(tmp_path), "--owner-init"])
+    handoff.main()
+    printed = capsys.readouterr()
+    assert not printed.err and not any(x in printed.out for x in ("private", "rank0", "source=", "expert="))
+    result = json.loads(printed.out)
+    assert result["check"] == "REVIEW_DEVICE"
+    run = result["manual_ep8"]
+    assert run["owner_init_selected"] and not run["unexpected_epoch_wait"]
+    assert run["source_count_waits"] == dict(
+        messages=7, unknown=1, remote=5, distinct_senders=3, distinct_words=5
+    )
+    assert "receiver_passed_epoch" in handoff.trial(tmp_path)["source_count_waits"]
+    path.write_bytes(b"MegaMoE local route initialization timeout: rank=1 core=1\n")
+    assert handoff.trial(tmp_path, owner_init=True)["unexpected_epoch_wait"]
+    monkeypatch.setattr(sys, "argv", ["handoff", "--owner-init"])
+    with pytest.raises(SystemExit) as exc:
+        handoff.main()
+    assert exc.value.code == 2
+
+
+def test_owner_init_exhaustive_coordinates():
+    raw = b"".join(
+        f"[rank{d}]: MegaMoE source count timeout: core={e % 32} expert={e} source={s}\n".encode()
+        for d in range(8)
+        for s in range(8)
+        for e in range(48)
+    )
+    assert handoff.count_waits(raw, owner_init=True) == dict(
+        messages=3072, unknown=0, remote=2688, distinct_senders=96, distinct_words=3072
+    )
