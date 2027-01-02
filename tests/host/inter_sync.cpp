@@ -1,0 +1,59 @@
+// Run the v12-pipe outer handshakes. Host atomics test event pairing and
+// participation, not NPU DMA visibility or the internal operator protocols.
+#include "sync_model.hpp"
+#include "target40/v12_config.hpp"
+#include <iterator>
+namespace mega::v41 {
+#include "join_grid.inc"
+}
+#include "target40/v9_sync.hpp"
+
+namespace v9 = mega::v41::v9;
+struct Step {
+    void (*run)();
+    int writers;
+};
+template<v9::Edge Kind>
+constexpr Step handoff{v9::edge<Kind>,Kind==v9::Vector ? 64 : 0};
+constexpr Step capture{mega::v41::join_grid,96};
+constexpr Step pipe_only{[]{asc_sync_pipe(PIPE_ALL);},0};
+constexpr Step plan[]={
+#include "plan.inc"
+};
+constexpr unsigned launches=5;
+std::atomic<unsigned> ready[launches][std::size(plan)][96]{};
+
+void run(int id) {
+    unit=id;
+    unsigned expected=0;
+    for(unsigned launch=0;launch<launches;++launch) {
+        const bool trace=launch%2;
+        for(unsigned i=0;i<std::size(plan);++i) {
+            auto [edge,writers]=plan[i];
+            if (edge==capture.run && !trace) continue;
+            if (id<writers) {
+                if (i%64==unsigned(id)) std::this_thread::yield();
+                ready[launch][i][id].store(1,std::memory_order_relaxed);
+            }
+            edge();
+            expected+=writers && ASC_IS_AIV;
+            assert(!pending_inter && inter_completions==expected);
+            for(int src=0;src<writers;++src)
+                assert(ready[launch][i][src].load(std::memory_order_relaxed));
+        }
+        // Only the launch boundary is a synthetic host barrier.
+        grid.arrive_and_wait();
+    }
+    assert(inter_completions==(ASC_IS_AIV ? 5*108+2*40 : 0));
+    // Check the distinct AIC FIX/FIX pairing used in the Cube fallback.
+    v9::edge<v9::Cube>();
+    assert(!pending_inter && inter_completions==expected+ASC_IS_AIC);
+}
+
+int main() {
+    std::vector<std::thread> pool;
+    for(int id=0;id<96;++id) pool.emplace_back(run,id);
+    for(auto& t:pool) t.join();
+    for(auto& f:up) assert(!f.slot.load());
+    for(auto& f:down) assert(!f.slot.load());
+}

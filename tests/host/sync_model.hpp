@@ -6,13 +6,15 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 #define __aicore__
 #define __gm__
 #define ASC_IS_AIC (unit>=64)
 #define ASC_IS_AIV (unit<64)
-enum { PIPE_ALL, PIPE_FIX, PIPE_S, DSB_DDR };
+enum { PIPE_ALL, PIPE_FIX, PIPE_S, DSB_DDR, PIPE_MTE3 };
 thread_local int unit;
 unsigned asc_get_block_idx() { return ASC_IS_AIC ? unit-64 : unit/2; }
 unsigned asc_get_sub_block_id() { assert(ASC_IS_AIV); return unit%2; }
@@ -24,12 +26,20 @@ auto asc_get_system_cycle() { return std::chrono::steady_clock::now().time_since
 void trap() { assert(false); }
 std::barrier grid(96),vectors(64),cubes(32);
 void join_grid() { grid.arrive_and_wait(); }
+// Model the flag-3 sites in edge() and join_grid() only. On dav-3510
+// an AIV can wait on S but cannot publish from S. A wait cannot supply
+// a missing arrival or consume the same generation twice.
+thread_local std::optional<decltype(vectors)::arrival_token> pending_inter;
+thread_local unsigned inter_completions=0;
 void asc_sync_inter_arrive(int pipe,int id) {
-    assert(id==3 && (ASC_IS_AIC ? pipe==PIPE_FIX : pipe==PIPE_S));
+    assert(id==3 && !pending_inter && (ASC_IS_AIC ? pipe==PIPE_FIX : pipe==PIPE_MTE3));
+    pending_inter.emplace((ASC_IS_AIC ? cubes : vectors).arrive());
 }
 void asc_sync_inter_wait(int pipe,int id) {
-    asc_sync_inter_arrive(pipe,id);
-    (ASC_IS_AIC ? cubes : vectors).arrive_and_wait();
+    assert(id==3 && pending_inter && (ASC_IS_AIC ? pipe==PIPE_FIX : pipe==PIPE_S));
+    (ASC_IS_AIC ? cubes : vectors).wait(std::move(*pending_inter));
+    pending_inter.reset();
+    ++inter_completions;
 }
 struct Flag {
     std::atomic<unsigned> slot{0};
