@@ -7,8 +7,18 @@ constexpr unsigned Slots=192, Pitch=520, Bytes=Slots*Pitch*8;
 using Word=uint64_t;
 using Buffer=KV_GM Word*;
 using Local=KV_UB Word*;
-// Max pending = 1023 + 512. The prefix scan uses two 256-lane banks.
-constexpr unsigned Scratch=(1536+512+1)*8;
+// Only the first 1024 keys are resident. Replay overflow from the live
+// score tile after the sort. The two scan banks also hold n between calls.
+#ifdef MEGA_KV_HOST
+using Count=uint16_t __attribute__((__may_alias__));
+#else
+using Count=uint16_t;
+#endif
+constexpr unsigned Scan=128, Scratch=1024*sizeof(Word)+2*Scan*sizeof(Count);
+static_assert(Scratch==8704);
+KV_FN KV_UB Count* counters(Local w) {
+    return reinterpret_cast<KV_UB Count*>(w+1024);
+}
 KV_FN unsigned slot(unsigned q,unsigned team,unsigned sub) {
     return ((q+team)*2+sub)*Pitch;
 }
@@ -31,8 +41,6 @@ KV_FN void trim(Local w,unsigned n) {
     KV_FOR(i,1024) { if (i>=n) w[i]=0; }
     KV_SYNC();
     sort1024(w);
-    KV_FOR(i,512) { if (i+1024<n) w[512+i]=w[1024+i]; }
-    KV_SYNC();
 }
 KV_VF void clear(Buffer workspace,unsigned b) {
     KV_FOR(i,3) workspace[(b+64*i)*Pitch]=0;
@@ -56,7 +64,8 @@ KV_VF void feed(Local w,KV_UB const uint16_t* scores,unsigned base,unsigned size
         }
         KV_SYNC();
     }
-    unsigned n=fresh ? 0u : unsigned(w[2048]);
+    auto* scan=counters(w);
+    unsigned n=fresh ? 0u : unsigned(scan[0]);
     KV_SYNC();
     if (fresh) {
         KV_FOR(i,512) w[i]=i<size ? candidate(scores[i],base+i) : 0;
@@ -65,36 +74,57 @@ KV_VF void feed(Local w,KV_UB const uint16_t* scores,unsigned base,unsigned size
         n=512;
     } else {
         Word threshold=w[511];
-        // Ping-pong scan. All 256 lanes participate, including tail padding.
-        auto* scan=w+1536;
-        KV_FOR(i,256) {
-            unsigned j=2*i;
-            scan[i]=unsigned(j<size && candidate(scores[j],base+j)>threshold)
-                + unsigned(j+1<size && candidate(scores[j+1],base+j+1)>threshold);
+        // Four scores per lane. Inclusive counts never exceed 512.
+        // All lanes, including those outside the scan, reach every barrier.
+        KV_FOR(i,Scan) {
+            unsigned count=0;
+            for (unsigned j=4*i;j<4*i+4 && j<size;++j)
+                count+=candidate(scores[j],base+j)>threshold;
+            scan[i]=Count(count);
         }
         KV_SYNC();
-        for (unsigned gap=1,bank=0;gap<256;gap*=2,bank^=256) {
-            KV_FOR(i,256) {
-                scan[(bank^256)+i]=scan[bank+i]+(i>=gap ? scan[bank+i-gap] : 0);
+        unsigned bank=0;
+        for (unsigned gap=1;gap<Scan;gap*=2) {
+            KV_FOR(i,Scan) {
+                scan[(bank^Scan)+i]=Count(scan[bank+i]+(i>=gap ? scan[bank+i-gap] : 0));
             }
             KV_SYNC();
+            bank^=Scan;
         }
-        KV_FOR(i,256) {
-            unsigned at=n+(i ? unsigned(scan[i-1]) : 0u);
-            for (unsigned j=2*i;j<2*i+2 && j<size;++j) {
+        unsigned total=n+unsigned(scan[bank+Scan-1]);
+        KV_FOR(i,Scan) {
+            unsigned at=n+(i ? unsigned(scan[bank+i-1]) : 0u);
+            for (unsigned j=4*i;j<4*i+4 && j<size && at<1024;++j) {
                 Word v=candidate(scores[j],base+j);
                 if (v>threshold) w[at++]=v;
             }
         }
-        n+=unsigned(scan[255]);
         KV_SYNC();
+        if (total>=1024) sort1024(w);
+        if (total>1024) {
+            // Keep the original threshold and offsets. Slots [1024,total)
+            // become [512,total-512) after sorting the first 1024 keys.
+            KV_FOR(i,Scan) {
+                unsigned at=n+(i ? unsigned(scan[bank+i-1]) : 0u);
+                if (at+4>1024) {
+                    for (unsigned j=4*i;j<4*i+4 && j<size;++j) {
+                        Word v=candidate(scores[j],base+j);
+                        if (v>threshold) {
+                            if (at>=1024) w[at-512]=v;
+                            ++at;
+                        }
+                    }
+                }
+            }
+            KV_SYNC();
+        }
+        n=total>=1024 ? total-512 : total;
     }
-    if (n>=1024) { trim(w,n); n-=512; }
-    KV_FOR(i,1) w[2048]=n;
+    KV_FOR(i,1) scan[0]=Count(n);
     KV_SYNC();
 }
 KV_VF void flush(Local w,Buffer workspace,unsigned q,unsigned team,unsigned sub) {
-    unsigned n=unsigned(w[2048]);
+    unsigned n=unsigned(counters(w)[0]);
     if (n>512) trim(w,n);
     auto* out=workspace+slot(q,team,sub);
     KV_FOR(i,512) out[8+i]=w[i];
