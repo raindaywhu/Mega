@@ -15,6 +15,7 @@ else:
 
 # Generated from the POD lock by device.pod_header. Reject drift before extracting C++.
 STAGE_SHA = "c5c5aa7e0b8fdeb54d4d597de55f5244cd6b71be0d4dfa95745293df30147997"
+BOUNDED_SHA = "61ea700b034542af6c0ce3047dfd6f00ea08208cec749ec034d41d64addb05cb"
 HEADERS = (
     "common.hpp",
     "layout/mega_moe.hpp",
@@ -39,13 +40,25 @@ def check_binding(root):
         raise ValueError("unexpected EP8 binding")
 
 
-def headers(reuse):
+def headers(reuse, *, active=False):
     out = {}
     for name in HEADERS:
         src = (reuse / "include/deep_gemm_pod" / name).read_text()
         if name == "mega_moe.hpp":
-            if upstream.digest(src) != STAGE_SHA:
+            digest = upstream.digest(src)
+            if digest not in (STAGE_SHA, BOUNDED_SHA):
                 raise ValueError("unexpected generated stage")
+            if not active and digest == BOUNDED_SHA:
+                # Other host probes select original line numbers. Restore just
+                # this declaration and verify the entire control before use.
+                src = (
+                    select(src, (1, 1693))
+                    + "    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, "
+                    + "rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));\n"
+                    + "".join(src.splitlines(keepends=True)[1710:])
+                )
+                if upstream.digest(src) != STAGE_SHA:
+                    raise ValueError("unexpected control reconstruction")
         else:
             raw = src.replace("deep_gemm_pod", "deep_gemm").replace("MEGA_POD_", "DEEP_GEMM_")
             if (
@@ -66,8 +79,9 @@ def geometry(reuse, limit):
     """Use real result_ptr strides, make_reduce_buffer and non-URMA layout declarations."""
     if type(limit) is not int or not 0 < limit <= 262144:
         raise ValueError("invalid byte limit")
-    files = headers(reuse)
+    files = headers(reuse, active=True)
     stage = files["mega_moe.hpp"]
+    bounded = upstream.digest(stage) == BOUNDED_SHA
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         for name in HEADERS[:3]:
@@ -76,13 +90,15 @@ def geometry(reuse, limit):
             dst.write_text(files[name])
         ptr = select(files["ascend/tile_ptr.hpp"], (58, 67), (73, 79))
         decl = select(stage, (105, 106), (121, 121), (123, 123), (130, 130), (174, 187))
-        plan = select(stage, (1646, 1647), (1664, 1694))
+        plan = select(stage, (1646, 1647), (1664, 1710 if bounded else 1694))
         exe = path / "layout"
         src = (
             """
 #include <cstdio>
 #include <deep_gemm_pod/layout/mega_moe.hpp>
-using namespace deep_gemm_pod;
+using deep_gemm_pod::aligned, deep_gemm_pod::UBSizeBytes, deep_gemm_pod::kNumAIVs;
+using deep_gemm_pod::kNumPipeEvents, deep_gemm_pod::kDataBlockBytes;
+namespace layout=deep_gemm_pod::mega_moe::layout;
 using namespace deep_gemm_pod::mega_moe::layout;
 using bfloat16_t=uint16_t;
 using float8_e4m3_t=uint8_t;
@@ -98,6 +114,8 @@ constexpr auto& kConfig=kWorkspace.config;
 constexpr bool kLowLatency=false, kRMSNorm=false, kSentinel=false;
 using rmsnorm_type=bfloat16_t;
 #define MEGA_POD_COMBINE_URMA 0
+#define MEGA_POD_PACKED_COMBINE 0
+#define MEGA_BACKBONE 1
 """
             + decl
             + plan
@@ -105,10 +123,12 @@ using rmsnorm_type=bfloat16_t;
 static_assert(kNumReduceStages==2 && kNumAIVs==64 && ub_reduce_inputs.shape_m==7);
 int main() {
     constexpr auto start=ub_reduce_inputs.addr;
+    constexpr auto control=make_reduce_buffer<kWorkspace,false,bfloat16_t>(start);
     constexpr auto capped=make_reduce_buffer<kWorkspace,false,bfloat16_t>(start, LIMIT);
     constexpr auto final=make_reduce_buffer<kWorkspace,false,bfloat16_t,true>(0, UBSizeBytes);
     static_assert(final.shape_n==5120 && UBSizeBytes==262144);
-    std::printf("%lu %lu %lu %lu\\n", start, ub_reduce_inputs.shape_n, capped.shape_n, final.offset(2));
+    std::printf("%lu %lu %lu %lu %lu\\n", start, control.shape_n, capped.shape_n,
+                final.offset(2), ub_reduce_inputs.shape_n);
 }
 """
         )
@@ -140,7 +160,7 @@ def chunks(base, width, *, early_calls=None):
 
 
 def report(reuse, limit):
-    base, width, capped, final = geometry(reuse, limit)
+    base, width, capped, final, active = geometry(reuse, limit)
 
     def scenario(n):
         if not n:
@@ -153,6 +173,7 @@ def report(reuse, limit):
         status="HOST_LAYOUT_ONLY",
         limit=limit,
         final_reserved_end=final,
+        active_layout=scenario(active),
         locked=scenario(width),
         capped_model=scenario(capped),
     )
@@ -173,7 +194,7 @@ def main():
     except (OSError, ValueError, subprocess.SubprocessError):
         parser.exit(2, "Check EP8 binding, pinned generated POD headers, C++20 compiler and byte limit.\n")
     print(json.dumps(result))
-    return int(result["locked"]["margin"] < 0)
+    return int(result["active_layout"]["margin"] < 0)
 
 
 if __name__ == "__main__":
