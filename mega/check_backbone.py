@@ -10,7 +10,19 @@ from pathlib import Path
 import torch
 
 from mega import check_chain, check_pod
-from mega.target40.backbone import ATT, BANKS, BF, C2, ENGRAM, HC, I32, INDEXED, POD, Backbone40
+from mega.target40.backbone import (
+    ATT,
+    BANKS,
+    BF,
+    C2,
+    ENGRAM,
+    HC,
+    I32,
+    INDEXED,
+    POD,
+    Backbone40,
+    cached_rows,
+)
 
 
 def fetch(ids):
@@ -109,17 +121,32 @@ def replay_host(library):
     from types import SimpleNamespace
 
     d = torch.device("cpu")
-    model = Backbone40(pages=9, device=d, rank=3, library=library)
+    prev_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(BF)
+        model = Backbone40(pages=9, device=d, rank=3, library=library)
+        assert all(t.dtype == torch.float32 for t in (model.gate_tmp, *model.init[1:4]))
+    finally:
+        torch.set_default_dtype(prev_dtype)
     # Descriptor-only stage spies never access the POD buffer or packed weights.
     roots = [(SimpleNamespace(buffer=torch.empty(32)), torch.zeros(8, dtype=torch.int64)) for _ in range(2)]
     pod = [torch.empty(shape, dtype=dt) for dt, *shape in POD]
     kw = fixture(model, roots, pod, populate=False)
+    kw["position"] = torch.arange(64, dtype=I32) + 480
     model.prepare(**kw)
     assert model.rows.shape == (40, 126)
     assert torch.equal(model.mirror[:, :54], model.rows[:, :54])
     assert model.warm["mapped"].max() == -1 and model.warm["used"].max() == 0
     for s, t in model.banks.items():
         assert torch.equal(t["length"], (kw["position"] + 1) // (2 if s in C2 else 1))
+    # Independent of bank(): verify both the launch rows and the device
+    # mirror. Comparing bank lengths alone missed a previous all-L20 alias.
+    for layer, source in enumerate([2] * 8 + [8] * 6 + [14] * 6 + [20] * 20):
+        for key, tensor in model.banks[source].items():
+            col = list(model.t).index(key)
+            assert model.rows[layer, col] == tensor.data_ptr(), (layer, key)
+            assert model.mirror[layer, col] == tensor.data_ptr(), (layer, key)
+        assert model.rows[layer, 18] == model.swa[layer].data_ptr()
     lib = model.lib
     ptr, num = ct.c_void_p, ct.c_uint
     lib.replay40.argtypes = [ptr, num, num, ptr, num, ptr]
@@ -141,15 +168,57 @@ def replay_host(library):
         assert trace.rows[:, offset].unique().numel() == 40
     lib.replay40(
         trace.rows.data_ptr(),
-        126,
+        128,
         3,
         trace.records.data_ptr(),
         trace.records.nbytes,
         trace.base.partial.data_ptr(),
     )
-    for col, diff, rc in [(0, 1, -2), (54 + 27, 32, -3)]:
+
+    # Exercise fixed-cohort admission without pretending to execute POD.
+    # Supply the exact completion state that the device would have to write.
+    def host_completion(error):
+        model.ready = False
+        model._pending = True
+        model.ext["history"].copy_(model._next_history)
+        model.ext["error"].fill_(error)
+        model.finish()
+
+    def must_reject(action):
+        try:
+            action()
+        except RuntimeError:
+            return
+        raise AssertionError("invalid step accepted")
+
+    new = dict(
+        embedding=-kw["embedding"],
+        token=kw["token"] + 5,
+        mask=kw["mask"],
+        rotation=[torch.full((64, 64), float(i)) for i in range(40)],
+        rope=kw["rope"],
+    )
+    before = model.records.clone()
+    mirror = model.mirror.clone()
+    must_reject(lambda: model.advance(**new))
+    host_completion(0)
+    model.advance(**new)
+    assert model.ready and torch.equal(model.records, before) and torch.equal(model.mirror, mirror)
+    assert torch.equal(model.rotations, torch.stack(new["rotation"]))
+    for config, dst in model._tables.values():
+        check = cached_rows(new["token"], model.ext["history"], new["mask"], config, d)
+        for k in ("codes", "tags", "scales"):
+            assert torch.equal(check[k], dst[k])
+    for src, t in model.banks.items():
+        assert torch.equal(t["length"], (kw["position"] + 2) // (2 if src in C2 else 1))
+    must_reject(lambda: host_completion(9))
+    must_reject(lambda: model.advance(**new))
+    for col, diff, rc in [(0, 1, -2), (54 + 27, 32, -3), (16, 32, -4), (18, 0, -5)]:
         bad = model.rows.clone()
-        bad[39, col] += diff
+        if diff:
+            bad[39, col] += diff
+        else:
+            bad[39, col] = bad[38, col]
         assert (
             lib.mega_pack40(bad.data_ptr(), 126, 3, 9, 1024, model.records.data_ptr(), model.records.nbytes)
             == rc
@@ -206,7 +275,17 @@ def run(mode, folder):
 
     data = golden.case(os.environ["MEGA_CASE_DIR"], rank) if mode == "golden" else None
     pages = data["pages"] if data else int(os.getenv("MEGA_PAGES", "10"))
-    model = Backbone40(pages=pages, device=d, rank=rank, library=binary, capture=data is not None)
+    policy = os.getenv("MEGA_SPARSE", "paired")
+    if policy not in ("paired", "serial"):
+        raise ValueError("MEGA_SPARSE must be paired or serial")
+    model = Backbone40(
+        pages=pages,
+        device=d,
+        rank=rank,
+        library=binary,
+        capture=data is not None,
+        paired=policy == "paired",
+    )
     roots = []
     nroots = int(os.getenv("MEGA_ROOTS", "2"))
     if nroots not in (2, 40):
@@ -225,25 +304,41 @@ def run(mode, folder):
         model.launch()
         torch.npu.synchronize()
         dist.barrier()
+        model.finish()
         report = [golden.compare(model, data)]
     else:
         kw = fixture(model, roots, [x for w in check_pod.weights(rank, d) for x in w])
         original = kw["layers"][0]["attention"]["gamma"]
         report = []
-        for name in ("base", "changed_l0", "restore"):
-            for t in model.banks.values():
-                for k in ("long", "index", "ring"):
-                    if k in t:
-                        t[k].zero_()
-            for x in model.swa:
-                x.zero_()
-            kw["layers"][0]["attention"]["gamma"] = -original if name == "changed_l0" else original
-            model.prepare(**kw)
+        kw["position"].sub_(1)
+        next_step = dict(
+            embedding=-kw["embedding"],
+            token=kw["token"] + 1,
+            mask=kw["mask"],
+            rotation=kw["rotation"],
+            rope=kw["rope"],
+        )
+        for name in ("base", "repack", "changed_l0", "restore", "advance"):
+            if name == "advance":
+                model.advance(**next_step)
+            elif name == "repack":
+                history = torch.cat([kw["token"][:, None], kw["history"][:, :2]], 1)
+                model.prepare(**{**kw, **next_step, "position": kw["position"] + 1, "history": history})
+            else:
+                for t in model.banks.values():
+                    for k in ("long", "index", "ring"):
+                        if k in t:
+                            t[k].zero_()
+                for x in model.swa:
+                    x.zero_()
+                kw["layers"][0]["attention"]["gamma"] = -original if name == "changed_l0" else original
+                model.prepare(**kw)
             torch.npu.synchronize()
             dist.barrier()
             result = model.launch()
             torch.npu.synchronize()
             dist.barrier()
+            model.finish()
             stats = model.stats.cpu()
             # Fixture router margins select one local expert per i across source ranks.
             expected = torch.zeros_like(stats)
@@ -259,12 +354,14 @@ def run(mode, folder):
                 or model.ext["error"].cpu().any()
             ):
                 raise AssertionError("degenerate decode or Engram miss")
-            history = torch.cat([kw["token"][:, None], kw["history"][:, :2]], 1)
-            if not torch.equal(history, model.ext["history"].cpu()):
-                raise AssertionError("history was not advanced exactly once")
             rel = check_last(model)
             if name == "base":
                 base = out
+            elif name == "repack":
+                second = out
+            elif name == "advance":
+                if not torch.equal(second, out):
+                    raise AssertionError("fixed-cohort advance diverged from full repack")
             elif torch.equal(base, out) != (name == "restore"):
                 raise AssertionError(f"failed L0 -> L39 dependency or replay in {name}")
             report.append(
@@ -282,6 +379,7 @@ def run(mode, folder):
         dict(
             rank=rank,
             synthetic=data is None,
+            sparse_policy=policy,
             roots=nroots,
             pages=model.pages,
             cases=report,

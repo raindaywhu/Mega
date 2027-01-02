@@ -9,7 +9,7 @@ DeepSeek V4.1-Flash 高吞吐 Decode，每卡 B64、DP8/TP1/EP8。每个 rank �
 ## 启动前
 
 1. 保留未提交的改动和旧实验。检查旧控制器与远端任务，先确认资源归属。使用独立干净工作树，将本地和服务器的 https://github.com/raindaywhu/Mega.git 同步至 origin/main 的同一提交，核对完整 SHA。续跑已存在的旧版实验时使用原工作树、同一 SHA 与原状态目录。不要重置他人改动、抢占设备或自动推送 main。
-2. 先读 docs/V8.md、docs/V7.md 和 docs/L23_DEVICE.md、docs/POD_A4W4.md、docs/DEVICE_REUSE.md、docs/WORK_PLAN.md、docs/MegaKernel_B64_EP8.md、docs/UPSTREAM_REUSE.md、rsi/mission.json、rsi/README.md、rsi/develop.md、rsi/l2_l3.md 和 rsi/SERVICE.md。确认已有 SSH 别名、可信主机密钥、环境脚本绝对路径、隔离测试仓库绝对路径和分配的逻辑卡。不要猜测服务器地址或默认占用第 0 卡。
+2. 先读 docs/V8_REVIEW.md、docs/V8.md、docs/V7.md 和 docs/L23_DEVICE.md、docs/POD_A4W4.md、docs/DEVICE_REUSE.md、docs/WORK_PLAN.md、docs/MegaKernel_B64_EP8.md、docs/UPSTREAM_REUSE.md、rsi/mission.json、rsi/README.md、rsi/develop.md、rsi/l2_l3.md 和 rsi/SERVICE.md。确认已有 SSH 别名、可信主机密钥、环境脚本绝对路径、隔离测试仓库绝对路径和分配的逻辑卡。不要猜测服务器地址或默认占用第 0 卡。
 3. 在本地 Mega 根目录运行 python3 rsi/upstream.py sync 和 python3 rsi/upstream.py audit。可按文档复用已有 Git clone。当前锁定 五个上游、168 个文件，检查上游漂移但不要中途换版本。运行 python3 rsi/device.py 生成设备包。有 g++ C++20 时加 --host-check。在具备 CPU PyTorch 的环境运行 python3 rsi/upstream_check.py 和 python3 -m pytest -q。按 docs/UPSTREAM_REUSE.md 复测 R28 的两种布局，分别记录实测和未测项。凭据、权重和真实请求留在受控环境。
 4. 第一优先级是 csrc/backbone40.asc 合编和完整设备循环。确认已有逻辑卡 0–7 整组独占分配时启动八卡模式。只有单卡时从下列 start 命令去掉 --reserved-ep8，使用分配的卡执行编译和单卡诊断，明确标记未测 EP。两个模式各用独立 state。不要默认占用第 0 卡，不复用旧版 state.json，不启动 probe.json。命令中变量从已授权环境填入。
 
@@ -21,8 +21,8 @@ python3 rsi/loop.py status --state rsi/run-backbone-v8
 
 ## v8 主任务
 
-- 检查 preflight.json 的 csrc/backbone40.asc 和 backbone40。八卡模式预检和每个开发候选都先跑实际全层入口的三次合成回归。看八个 rank、每层 3072 条路由、L0 扰动和恢复。编译或数值普通失败自行修复，若设备异常、超时或远端状态不明则先确认所有进程及设备已退出，不盲目复投。
-- 对当前最佳候选在隔离工作树复现，记录 SHA 和补丁摘要。与控制器错开设备时段。按 docs/V8.md 执行 scripts/v8.sh ep8、257 页尾块和可行时的独立根对照。用部署原生路径导出入场缓存和每层输出，使用 golden.save_case 准备 8 份本地数据，执行 scripts/v8.sh golden。先定位首个层差异，再做多步与动态换页。保留实际启动数、层次、量化、通信、trace 与未测项。不要将敏感数据写回仓库。
+- 检查 preflight.json 的 csrc/backbone40.asc 和 backbone40。八卡模式预检和每个开发候选都先跑实际全层入口的五次合成回归。看八个 rank、每层 3072 条路由、L0 扰动和恢复、第二步 advance 与 repack 一致。优先核对 L2/8/14/20 的四组独立页、HC/Gate/POD 返回时的空槽事件，尤其是组内 3 号事件与 join_grid 复用。编译或数值普通失败自行修复，若设备异常、超时或远端状态不明则先确认所有进程及设备已退出，不盲目复投。
+- 对当前最佳候选在隔离工作树复现，记录 SHA 和补丁摘要。与控制器错开设备时段。按 docs/V8.md 执行 scripts/v8.sh ep8、257 页尾块和可行时的独立根对照。用部署原生路径导出入场缓存和每层输出，使用 golden.save_case 准备 8 份本地数据，执行 scripts/v8.sh golden。提供每层每 token 的 route_ids 和 route_weights，用 golden.cache_rows 在原生前向后采集新写行。核对 routes_checked 和 cache_rows_checked。缺少时补齐原生采集。先定位首个层差异，再做多步与动态换页。用同一批输入单独切换 Gate、C1 小投影和 Sparse 的对照开关，验证最慢 rank 的整步耗时。保留实际启动数、层次、量化、通信、trace 与未测项。不要将敏感数据写回仓库。
 - 主干准确后继续真实服务，固定每卡 B64、DP8/TP1/EP8，比较同精度最快原生、相同设备函数分层发射和全层单启动。按最慢 rank 分析 L20 全量打分、候选裁剪、EP 等待、Engram 入场与指令缓存。质量和 TTFT、TPOT P95 合格后按有效提交输出 token/s/卡迭代。不能停在合成冒烟、控制流、单轮 golden 或单算子收益。
 
 ## 回归定位

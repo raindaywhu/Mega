@@ -7,6 +7,16 @@ enum Extra : unsigned {
     EMB, EPROJ, QK, MATERIAL, FINAL_WEIGHT, RESULT, TOKEN, PACKED_MX, EMB_SF, PROJ_SF, EXTRA_COUNT
 };
 
+// Debug-only copy after Gate publication and before POD may reuse its root.
+KV_VF void copy_routes(unsigned b,KV_GM const int64_t* ids,KV_GM const float* weights,
+                       KV_GM int64_t* out_ids,KV_GM float* out_weights) {
+    KV_FOR(i,6) {
+        unsigned j=b*6+i;
+        out_ids[j]=ids[j];
+        out_weights[j]=weights[j];
+    }
+}
+
 // L20 projects KV and index weights, later refresh layers project only
 // index weights. Unlike C2, the C1 producer has no ring or pooling gate.
 KV_VF void index_row(Table t,unsigned b,unsigned pages,unsigned pitch,unsigned ipitch,
@@ -14,15 +24,12 @@ KV_VF void index_row(Table t,unsigned b,unsigned pages,unsigned pitch,unsigned i
                      KV_GM const float* rotations,KV_GM const int32_t* positions,
                      bool first,Scratch tmp) {
     auto* row=projected+b*(first ? 544 : 32);
-    pack_query(t,b,row+(first ? 512 : 0),q,rotations,positions);
+    pack_query(t,b,row+(first ? 512 : 0),q,rotations,positions,first ? QSF : unsigned(ROW_SF));
     if (first) {
         KV_FOR(i,512) tmp[i]=rounded(row[i]);
         KV_SYNC();
         publish_latent(t,b,pages,pitch,ipitch,1.e-6f,tmp);
     }
-}
-KV_VF void transpose_sf(Table t,unsigned b) {
-    KV_FOR(i,64) ptr<uint16_t>(t,ROW_SF)[b*64+i]=ptr<uint16_t>(t,QSF)[(i%2)*2048+b*32+i/2];
 }
 
 template<unsigned Size>
@@ -93,7 +100,7 @@ KV_FN float post(BF h,BF x,FP mix,FP comb,unsigned b,unsigned r,unsigned i) {
 // scales, never projected K/V. Both layers read the same pre-step history.
 // Preserve collective participation on a miss. Reject the entire step
 // using the per-request error tensor afterwards.
-KV_VF void lookup(Table t,unsigned b,unsigned slot) {
+KV_VF void lookup(Table t,unsigned b,unsigned slot,KV_UB unsigned* slots) {
     auto* history=ptr<uint32_t>(t,HISTORY)+b*3;
     auto* factor=ptr<uint64_t>(t,FACTORS);
     auto* mod=ptr<uint32_t>(t,MODULI);
@@ -102,21 +109,28 @@ KV_VF void lookup(Table t,unsigned b,unsigned slot) {
     auto* rows=ptr<uint16_t>(t,EMB)+b*6144;
     const bool packed=ptr<int>(t,PACKED_MX)[0]!=0;
     bool blocked=ptr<int>(t,MASK)[b]!=0;
-    KV_FOR(i,6144) {
-        unsigned head=i/256;
+    // One hash and tag probe per head. The 256 channels then gather
+    // using the resolved slot, including on misses and masked requests.
+    KV_FOR(head,24) {
         uint64_t x=uint64_t(ptr<uint32_t>(t,TOKEN)[b])*factor[0];
         for (unsigned k=0;k<=head/8;++k) x^=uint64_t(history[k])*factor[k+1];
         unsigned id=unsigned(x%mod[head])+origin[head];
         unsigned p=(id*2654435761u)>>20;
         for (unsigned k=0;k<4096 && tags[p]!=-1 && unsigned(tags[p])!=id;++k) p=(p+1)&4095u;
         bool ok=unsigned(tags[p])==id;
-        if (!(i%256)) ptr<int>(t,ERROR)[(slot*64+b)*24+head]=ok || blocked ? 0 : int(id+1);
+        ptr<int>(t,ERROR)[(slot*64+b)*24+head]=ok || blocked ? 0 : int(id+1);
+        slots[head]=ok && !blocked ? p : 4096u;
+    }
+    KV_SYNC();
+    KV_FOR(i,6144) {
+        unsigned p=slots[i/256];
+        bool ok=p<4096;
         if (packed) {
-            ptr<uint8_t>(t,EMB)[b*6144+i]=ok && !blocked ? ptr<uint8_t>(t,CODES)[p*256+i%256] : 0;
+            ptr<uint8_t>(t,EMB)[b*6144+i]=ok ? ptr<uint8_t>(t,CODES)[p*256+i%256] : 0;
             if (!(i%64)) ptr<uint16_t>(t,EMB_SF)[(i/64)*64+b]=
-                ok && !blocked ? ptr<uint16_t>(t,SCALES)[p*4+(i%256)/64] : 0x7f7f;
+                ok ? ptr<uint16_t>(t,SCALES)[p*4+(i%256)/64] : 0x7f7f;
         } else {
-            rows[i]=ok && !blocked ? round_bf(float(ptr<int8_t>(t,CODES)[p*256+(i%256)])*
+            rows[i]=ok ? round_bf(float(ptr<int8_t>(t,CODES)[p*256+(i%256)])*
                                                 ptr<float>(t,SCALES)[p*8+(i%256)/32]) : 0;
         }
     }

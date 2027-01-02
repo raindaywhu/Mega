@@ -585,7 +585,9 @@ def main():
     parser.add_argument("--host-check", action="store_true")
     parser.add_argument("--build", action="store_true", help="compile the target40 library with Bisheng")
     parser.add_argument("--build-pod", action="store_true", help="compile the standalone EP8 diagnostic")
-    parser.add_argument("--build-backbone", action="store_true", help="compile V4.1-Flash 40-layer EP8 entry")
+    parser.add_argument(
+        "--build-backbone", action="store_true", help="compile V4.1-Flash 40-layer EP8 entry"
+    )
     parser.add_argument("--build-chain", action="store_true", help="compile optional two-layer EP8 entry")
     parser.add_argument("--build-select", action="store_true", help="compile pinned DeepSelect control")
     args = parser.parse_args()
@@ -610,6 +612,17 @@ def main():
                 tmp = f"build/{name}.tmp.so"
                 source = f"build/reuse/{name}.asc" if name == "select_probe" else f"csrc/{name}.asc"
                 command = remote.build_args(Path(root), source, tmp, reuse=True)
+                if name == "backbone40":
+                    for var, default, control, define in (
+                        ("MEGA_GATE_N", "64", "128", "MEGA_GATE_N128"),
+                        ("MEGA_GAIN_TEAMS", "4", "1", "MEGA_GAIN_SINGLE"),
+                    ):
+                        option = os.getenv(var, default)
+                        if option not in (default, control):
+                            parser.error(f"{var} must be {default} or {control}")
+                        if option == control:
+                            command.insert(1, "-D" + define)
+                        print(var, option, flush=True)
                 sp.run(command, cwd=upstream.HERE.parent, check=True)
                 os.replace(upstream.HERE.parent / tmp, upstream.HERE.parent / f"build/{name}.so")
     print("Device tree", args.out, pkg["sha"], "No device execution.")

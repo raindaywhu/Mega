@@ -11,7 +11,8 @@ extern "C" void select_sparse(Table t,unsigned pages,unsigned stride) {
     restore(t,0,pages,stride,w);
 }
 extern "C" void engram(Table t,unsigned slot) {
-    for(unsigned b=0;b<64;b++) lookup(t,b,slot);
+    unsigned slots[24];
+    for(unsigned b=0;b<64;b++) lookup(t,b,slot,slots);
 }
 extern "C" void hc_tail(Table t,BF h,BF x,FP pre,FP mix,FP comb,unsigned last) {
     float w[5888];
@@ -24,6 +25,5 @@ extern "C" void c1(Table t,float* proj,BF q,float* rope,int32_t* positions,unsig
     float w[1664];
     for(unsigned b=0;b<64;b++) {
         index_row(t,b,2,64*288,4352,proj,q,rope,positions,full,w);
-        transpose_sf(t,b);
     }
 }

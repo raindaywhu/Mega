@@ -548,3 +548,35 @@ def test_ep8_preflight_requires_complete_rank_receipt(tmp_path, monkeypatch):
     with contextlib.ExitStack() as stack:
         r = remote.preflight({"device": 2, "reserved_ep8": True}, tmp_path, tmp_path, stack)
     assert r["status"] == "DEV_FAIL" and not r["model_verified"]
+
+
+def test_backbone_retire_protocol(package, tmp_path):
+    device.stage(package, tmp_path / "reuse", False)
+    (tmp_path / "c_api").mkdir()
+    (tmp_path / "c_api/asc_simd.h").touch()
+    subprocess.run(
+        [
+            "g++",
+            "-std=c++20",
+            "-I.",
+            "-Ireuse/include",
+            f"-I{ROOT}/csrc",
+            str(ROOT / "tests/host/retire.cpp"),
+            "-o",
+            "retire",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["./retire"], cwd=tmp_path, check=True)
+    for file, calls in (
+        ("hc.hpp", ["retire_hc_b64();", "retire_gate_b64();"]),
+        ("ep8_w4a4.hpp", ["retire_hc_b64();", "retire_pod_b64<WithRms>();"]),
+    ):
+        source = (ROOT / "csrc/target40" / file).read_text()
+        assert all(source.count(call) == 1 for call in calls)
+    for prefix in ("deep_gemm", "deep_gemm_pod"):
+        mhc = (tmp_path / "reuse/include" / prefix / "mega_mhc.hpp").read_text()
+        for symbol, count in (("L1X", 4), ("L1NewResidual", 1), ("UBNewResidual", 2)):
+            assert f"kNum{symbol}Stages = {count};" in mhc
+        assert mhc.count("set_intra_blocks<") == 5

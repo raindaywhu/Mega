@@ -15,7 +15,16 @@ __aicore__ inline void project_b64(const C2Args& a) {
     constexpr auto load = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto store = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
     // Two M subtiles per tile, one UB slot on each AIV.
-    bf16_gemm_impl_stage<Major::K,Major::K,64,N,K,64,32,128,32,32,64,
+    // Narrow C1 gain has only 32 outputs. Tile M and N to give four
+    // teams independent work, still two complete MAD tiles per team.
+#ifdef MEGA_GAIN_SINGLE
+    constexpr bool narrow=false;
+#else
+    constexpr bool narrow=N==32;
+#endif
+    constexpr unsigned m=narrow ? 32 : 64, n=narrow ? 16 : 32;
+    static_assert(N%n==0 && 64%m==0);
+    bf16_gemm_impl_stage<Major::K,Major::K,64,N,K,m,n,128,m/2,n,64,
         2,2,1,32,load,load,store,false,GemmType::Normal,float,
         epilogue::operators::Identity,1,false>(
         a.x,a.weight,a.projection,64,N,K,nullptr,1,epilogue::Args{});

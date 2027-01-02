@@ -1,6 +1,8 @@
 """One B64 decode step, V4.1-Flash. All tensor allocation and admission are outside launch."""
 
 import ctypes as ct
+from functools import lru_cache
+from itertools import groupby
 
 import torch
 
@@ -69,17 +71,61 @@ def check(x, spec, key, device=CPU):
     return x
 
 
-def sparse_metadata(max_length):
-    """Two SplitKVRanges per team. One query per range, no cross-request merging."""
-    if not 1 <= max_length <= 524288:
+def sparse_metadata(lengths, *, paired=True):
+    """Plan FIRST/REUSE at 512-token granularity, including the padded final tile.
+
+    DeepGEMM directs query bits 0/1 to Vector 0 and bits 2/3 to Vector 1.
+    Interleave independent tiles, never combine different rows into one MAD.
+    Each team has exactly one contiguous interval and an empty second range.
+    """
+    if isinstance(lengths, int):
+        lengths = [lengths] * B
+    if len(lengths) != B or any(type(n) is not int or not 1 <= n <= 524288 for n in lengths):
         raise ValueError("invalid C1 extent")
-    n = min(32, (max_length + 511) // 512)
-    data = [v for b in range(B) for v in (b * n, (b + 1) * n)]
-    for b in range(B):
-        for j in range(n):
-            control = 1 | (64 << 4) | (1 << 11) | ((j == 0) << 14) | ((j + 1 == n) << 15)
-            data.extend([b * 256 + j * 8, control, b, n, j * 64, 0, (512 << 16) + j * 512, 0, 0, 0])
-    return torch.tensor(data, dtype=I32)
+    counts = tuple(min(32, (n + 511) // 512) for n in lengths)
+    return _sparse_plan(counts, paired).clone()
+
+
+@lru_cache(maxsize=16)
+def _sparse_plan(counts, paired):
+    if not paired:
+        # Original padded 1Q schedule for on-board A/B.
+        n = max(counts)
+        data = [v for b in range(B) for v in (b * n, (b + 1) * n)]
+        for b in range(B):
+            for j in range(n):
+                control = 1 | (64 << 4) | (1 << 11) | ((j == 0) << 14) | ((j + 1 == n) << 15)
+                data.extend([b * 256 + j * 8, control, b, n, j * 64, 0, (512 << 16) + j * 512, 0, 0, 0])
+        return torch.tensor(data, dtype=I32)
+
+    tiles = [
+        (base, q, j)
+        for base in range(0, B, 4)
+        for j in range(max(counts[base : base + 4]))
+        for q in (0, 2, 1, 3)
+        if j < counts[base + q]
+    ]
+    header, data = [], []
+    for team in range(32):
+        lo, hi = len(tiles) * team // 32, len(tiles) * (team + 1) // 32
+        header.extend([lo, hi, hi, hi])
+        # A team may start/end inside a QBlock or cross multiple QBlocks.
+        # Its UB logits are indexed relative to each local output begin.
+        for base, members in groupby(tiles[lo:hi], key=lambda x: x[0]):
+            block = list(members)
+            ranges = [0] * 4
+            for _, q, j in block:
+                if not ranges[q]:
+                    ranges[q] = j * 512
+                ranges[q] += 512 << 16
+            for i, (_, q, j) in enumerate(block):
+                ctl = (1 << q) | (64 << 4) | (4 << 11) | ((i == 0) << 14) | ((i + 1 == len(block)) << 15)
+                # The single-query VF uses the LOW word even for mask=2.
+                # Each Vector preloads two 2048-entry mapping rows.
+                maps = [0, 0]
+                maps[q // 2] = (q % 2) * 2048 + j * 64
+                data.extend([(base + q) * 256 + j * 8, ctl, base, len(block), *maps, *ranges])
+    return torch.tensor(header + data, dtype=I32)
 
 
 def admission(token, history, mask, table):
@@ -145,7 +191,11 @@ def cached_rows(token, history, mask, table, device):
 
 
 def bank(layer):
-    return max((layer for layer in BANKS if layer <= layer), default=2)
+    # L0/1 supply a valid but disabled long-cache binding. Starting at L2,
+    # each producer and its consumers must use the SAME independent bank.
+    if not 0 <= layer < 40:
+        raise ValueError("invalid backbone layer")
+    return max((src for src in BANKS if src <= layer), default=2)
 
 
 def alloc(spec, device):
@@ -159,10 +209,11 @@ class Backbone40:
     admission change each step. No cache ownership transfer across streams.
     """
 
-    def __init__(self, *, pages, device, rank, library="build/backbone40.so", capture=False):
+    def __init__(self, *, pages, device, rank, library="build/backbone40.so", capture=False, paired=True):
         if not 0 <= rank < 8:
             raise ValueError("bad EP8 rank")
         self.rank = rank
+        self.paired = paired
         self.base = base = AttentionV7(
             device=device, pages=pages, library=library, padding=(0, 0, 0), reserve_scores=True
         )
@@ -173,6 +224,9 @@ class Backbone40:
         lib.mega_pack40.argtypes = [ptr, num, num, num, num, ptr, num]
         lib.mega_backbone40.argtypes = [ptr, num, ptr, num, ptr]
         self.ready = False
+        self._pending = self._can_advance = False
+        self._split_key = None
+        self.rotations = torch.empty(40, B, 64, dtype=F, device=d)
         self.pages = pages
         self.stride = (pages + 7) // 8 * 512
         self.t = base.data.copy()
@@ -192,6 +246,8 @@ class Backbone40:
         if capture:
             self.taps = alloc(
                 dict(
+                    route_ids=(torch.int64, 40, B, 6),
+                    route_weights=(F, 40, B, 6),
                     wo=(BF, 40, B, 5120),
                     moe=(BF, 40, B, 5120),
                     residual=(BF, 40, B, 4, 5120),
@@ -204,7 +260,9 @@ class Backbone40:
         self.swa = [torch.empty(B, 128 * 528, dtype=U, device=d) for _ in range(40)]
         self.stats = torch.empty(40, 48, dtype=I32, device=d)
         self.moe = torch.empty(B, 5120, dtype=BF, device=d)
-        self.gate_tmp = torch.empty(B, 384, device=d)
+        # vLLM may construct the runner under a BF16 default. Gate partials
+        # and HC pre/post/comb are addressed as float* in the device ABI.
+        self.gate_tmp = torch.empty(B, 384, dtype=F, device=d)
 
         def scratch():
             return list(
@@ -224,9 +282,9 @@ class Backbone40:
         self.ffn, self.att = scratch(), scratch()
         self.init = [
             torch.empty(B, 4, 5120, dtype=BF, device=d),
-            torch.tensor([[1.0, 0.0, 0.0, 0.0]]).repeat(B, 1).to(d),
-            torch.zeros(B, 4, device=d),
-            torch.eye(4).repeat(B, 1, 1).to(d),
+            torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=F).repeat(B, 1).to(d),
+            torch.zeros(B, 4, dtype=F, device=d),
+            torch.eye(4, dtype=F).repeat(B, 1, 1).to(d),
             torch.zeros(B, 5120, dtype=BF, device=d),
         ]
         self.warm = dict(
@@ -240,23 +298,50 @@ class Backbone40:
         if (pos < 0).any() or (pos >= self.pages * 64).any():
             raise ValueError("position outside KV capacity")
         idx = torch.arange(B, dtype=I32)
-        self.t["owners"].copy_(idx)
-        self.base.z["pos"].copy_(idx)
+        if pages is not None:
+            self.t["owners"].copy_(idx)
+            self.base.z["pos"].copy_(idx)
+            for src, t in self.banks.items():
+                ids = check(pages[src], (I32, B, self.pages), "pages")
+                if ids.min() < 0 or ids.max() >= ids.numel() or ids.unique().numel() != ids.numel():
+                    raise ValueError("shared or invalid page map")
+                t["pages"].copy_(ids)
         self.t["swa_idx"][0].copy_(idx * 128 + pos % 128)
         slot = torch.arange(128, dtype=I32)
         self.base.z["sw_ids"][0].copy_(torch.where(slot <= pos[:, None], idx[:, None] * 128 + slot, -1))
-        splits = sparse_metadata(int(pos.max()) + 1)
-        self.ext["splits"][: splits.numel()].copy_(splits)
-        for src, t in self.banks.items():
-            ids = check(pages[src], (I32, B, self.pages), "pages")
-            if ids.min() < 0 or ids.max() >= ids.numel() or ids.unique().numel() != ids.numel():
-                raise ValueError("shared or invalid page map")
-            n = (pos + 1) // (2 if src in C2 else 1)
-            t["length"].copy_(n)
-            t["append"].copy_(pos % 2 if src in C2 else torch.ones_like(pos))
-            t["partition"].copy_(score_partition(n))
-            t["pages"].copy_(ids)
-            t["rope"].copy_(check(rope[src], (F, B, 64), "source RoPE", self.device))
+        lengths = (pos + 1).tolist()
+        key = (self.paired, tuple(min(32, (n + 511) // 512) for n in lengths))
+        if self._split_key != key:
+            splits = sparse_metadata(lengths, paired=self.paired)
+            self.ext["splits"][: splits.numel()].copy_(splits)
+            self._split_key = key
+        for sources, n, append in ((C2, (pos + 1) // 2, pos % 2), ((20,), pos + 1, torch.ones_like(pos))):
+            partition = score_partition(n)
+            for src in sources:
+                t = self.banks[src]
+                t["length"].copy_(n)
+                t["append"].copy_(append)
+                t["partition"].copy_(partition)
+                t["rope"].copy_(check(rope[src], (F, B, 64), "source RoPE", self.device))
+
+    def _inputs(self, embedding, token, history, mask, position, pages, rope, rotation):
+        d = self.device
+        self.metadata(position, pages, rope)
+        if len(rotation) != 40:
+            raise ValueError("expected 40 rotation slices")
+        torch.stack([check(r, (F, B, 64), "rotation", d) for r in rotation], out=self.rotations)
+        self.init[0].copy_(check(embedding, (BF, B, 5120), "embedding", d)[:, None, :].expand(-1, 4, -1))
+        for k, x in dict(token=token, mask=mask).items():
+            self.ext[k].copy_(check(x, EXT[k], k))
+        if pages is not None:
+            self.ext["history"].copy_(check(history, EXT["history"], "history"))
+        self._position = position.clone()
+        self._next_history = torch.cat([token[:, None], history[:, :2]], 1)
+        self.stats.zero_()
+        self.ext["error"].fill_(-1)
+        self.ext["result"].fill_(float("nan"))
+        for value in self.taps.values():
+            value.fill_(float("nan") if value.is_floating_point() else -2)
 
     def prepare(
         self,
@@ -273,7 +358,11 @@ class Backbone40:
         roots,
         final_weight,
     ):
-        self.ready = False
+        if self._pending:
+            raise RuntimeError("finish the previous step before rebinding")
+        if pages is None:
+            raise ValueError("prepare requires page maps")
+        self.ready = self._can_advance = False
         d = self.device
         if (
             len(layers) != 40
@@ -286,16 +375,9 @@ class Backbone40:
             check(delta, (torch.int64, 8), "peer deltas", d)
             if buf.buffer.device != d or not buf.buffer.is_contiguous() or not buf.buffer.nbytes:
                 raise ValueError("bad POD buffer")
-        self.metadata(position, pages, rope)
-        self.init[0].copy_(check(embedding, (BF, B, 5120), "embedding", d)[:, None, :].expand(-1, 4, -1))
-        for k, x in dict(token=token, history=history, mask=mask).items():
-            self.ext[k].copy_(check(x, EXT[k], k))
+        self._inputs(embedding, token, history, mask, position, pages, rope, rotation)
         self.ext["final_weight"] = check(final_weight, (BF, 5120), "final norm", d)
-        self.stats.zero_()
-        self.ext["error"].fill_(-1)
-        self.ext["result"].fill_(float("nan"))
-        for value in self.taps.values():
-            value.fill_(float("nan") if value.is_floating_point() else -2)
+        self._tables = {}
         self.refs = []
         for layer, w in enumerate(layers):
             t = {**self.t, **self.banks[bank(layer)], "swa": self.swa[layer], **self.ext}
@@ -311,7 +393,7 @@ class Backbone40:
                     epoch = max(i for i, src in enumerate(INDEXED) if src <= layer)
                     for key in ("topk2", "mapped", "used"):
                         t[key] = self.taps[key][epoch]
-            z.update(c2_x=self.att[4], rotation=check(rotation[layer], (F, B, 64), "rotation", d))
+            z.update(c2_x=self.att[4], rotation=self.rotations[layer])
             for k in ATT:
                 ref = z[k]
                 shape = ref.shape[1:]
@@ -330,7 +412,14 @@ class Backbone40:
             ew = self.init[4]
             if layer in ENGRAM:
                 table = w["engram"]
-                t.update(cached_rows(token, history, mask, table, d))
+                cache = cached_rows(token, history, mask, table, d)
+                t.update(cache)
+                # Retain immutable admission parameters and stable destinations.
+                frozen = {k: table[k].clone() for k in ("factors", "moduli", "origins")}
+                frozen["fetch"] = table["fetch"]
+                if "projection_sf" in table:
+                    frozen["projection_sf"] = True
+                self._tables[layer] = (frozen, cache)
                 t["qk"] = check(table["qk"], EXT["qk"], "qk", d)
                 dtype = BF
                 if "projection_sf" in table:
@@ -357,6 +446,8 @@ class Backbone40:
                 *self.att,
             ]
             self.refs.append([*t.values(), *z.values(), *expert, *self.init, ew, self.mirror[layer]])
+            if self.taps:
+                self.refs[-1].extend([self.taps["route_ids"][layer], self.taps["route_weights"][layer]])
         self.rows = torch.tensor([[x.data_ptr() for x in seq] for seq in self.refs], dtype=torch.int64)
         self.mirror[:, :54].copy_(self.rows[:, :54].contiguous())
         record = torch.empty_like(self.records, device="cpu")
@@ -379,10 +470,49 @@ class Backbone40:
             raise RuntimeError("prepare a fresh NPU step first")
         self.ready = False
         stream = torch.npu.current_stream(self.device).npu_stream
+        self._stream = stream
         partial = self.base.partial
         rc = self.lib.mega_backbone40(
             self.records.data_ptr(), self.records.nbytes, partial.data_ptr(), partial.nbytes, stream
         )
         if rc:
             raise RuntimeError(f"mega_backbone40 failed {rc}")
+        self._pending = True
         return self.ext["result"]
+
+    def finish(self):
+        """Check the device history and misses on the launch stream before reuse.
+
+        This is a synchronous, rank-local admission guard. The caller must
+        obtain EP group agreement before issuing any subsequent collective.
+        """
+        if not self._pending:
+            raise RuntimeError("no launch to finish")
+        if not self.base.on_cpu and torch.npu.current_stream(self.device).npu_stream != self._stream:
+            raise RuntimeError("finish on the launch stream")
+        errors = self.ext["error"].cpu()
+        history = self.ext["history"].cpu()
+        self._pending = False
+        self._can_advance = False
+        if errors.any() or not torch.equal(history, self._next_history):
+            raise RuntimeError("Engram miss or invalid history, restore KV before preparing again")
+        self._can_advance = True
+
+    def advance(self, *, embedding, token, mask, rope, rotation):
+        """Same 64 sessions, stream, page maps, roots and weights. Advance by one.
+
+        No repack, address transfer, device cache reallocation or page scan.
+        Host fetch is still required. A failed advance must be re-prepared.
+        """
+        if self.ready or self._pending or not self._can_advance:
+            raise RuntimeError("advance requires a successfully finished step")
+        if not self.base.on_cpu and torch.npu.current_stream(self.device).npu_stream != self._stream:
+            raise RuntimeError("advance on the launch stream")
+        self._can_advance = False
+        history = self._next_history
+        self._inputs(embedding, token, history, mask, self._position + 1, None, rope, rotation)
+        for table, dst in self._tables.values():
+            rows = cached_rows(token, history, mask, table, CPU)
+            for k in ("tags", "codes", "scales"):
+                dst[k].copy_(rows[k])
+        self.ready = True

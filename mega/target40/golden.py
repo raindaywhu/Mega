@@ -70,8 +70,84 @@ def prepare(model, data, roots):
         for name in ("long", "index", "ring") if layer in C2 else ("long", "index"):
             copy(model.banks[layer][name], data["banks"][layer][name], name)
     model.prepare(**args, roots=roots, layers=layers)
+    cache_evidence(data["expected"])
+    routes = route_evidence(data["expected"])
     for k, x in {**model.taps, "stats": model.stats, "result": model.ext["result"]}.items():
+        if not routes and k in ("route_ids", "route_weights"):
+            continue
         check(data["expected"][k], (x.dtype, *x.shape), k)
+
+
+CACHE_SPEC = {
+    "swa_step": (torch.uint8, 40, 64, 528),
+    "long_step": (torch.uint8, 4, 64, 288),
+    "index_step": (torch.uint8, 4, 64, 68),
+    "ring_step": (torch.float32, 3, 64, 2, 512),
+}
+
+
+def cache_evidence(expected):
+    keys = set(CACHE_SPEC).intersection(expected)
+    if keys:
+        if len(keys) != len(CACHE_SPEC):
+            raise ValueError("supply all four cache snapshots")
+        for key, spec in CACHE_SPEC.items():
+            check(expected[key], spec, key)
+    return bool(keys)
+
+
+def cache_rows(swa, banks, position, pages):
+    """Snapshot written rows after a step. Call separately on native reference state.
+
+    Fetch only touched pages/rows. For C2 with no append, zero out the
+    corresponding reference row instead of dereferencing an invalid KV index.
+    """
+    pos = check(position, (torch.int32, 64), "position").long()
+    b = torch.arange(64)
+
+    def take(x, rows):
+        return x.index_select(0, rows.to(x.device)).cpu()
+
+    out = {k: [] for k in CACHE_SPEC}
+    for x in swa:
+        out["swa_step"].append(take(x.view(-1, 528), 128 * b + pos % 128))
+    for src in BANKS:
+        t = banks[src]
+        if src in C2:
+            out["ring_step"].append(take(t["ring"].view(-1, 2, 512), 32 * b + pos % 32))
+        logical = pos if src == 20 else pos // 2
+        page = pages[src][b, logical // 64].long()
+        slot = logical % 64
+        latent = take(t["long"].view(-1, 288), page * 64 + slot)
+        raw = take(t["index"], page)
+        key = raw[:, :4096].view(64, 64, 64)[b, slot]
+        scale = raw[:, 4096:].view(64, 64, 4)[b, slot]
+        index = torch.cat([key, scale], 1)
+        if src in C2:
+            latent[pos % 2 == 0] = 0
+            index[pos % 2 == 0] = 0
+        out["long_step"].append(latent)
+        out["index_step"].append(index)
+    return {k: torch.stack(v) for k, v in out.items()}
+
+
+def check_cache_layer(layer, cache, expected):
+    for k in CACHE_SPEC:
+        layers = range(40) if k == "swa_step" else C2 if k == "ring_step" else BANKS
+        if layer in layers:
+            idx = layers.index(layer)
+            # Strict even for FP32 ring state. Catch stale bytes and signed zero.
+            a = cache[k][idx].view(torch.uint8)
+            b = expected[k][idx].view(torch.uint8)
+            if not torch.equal(a, b):
+                request = int((a != b).view(64, -1).any(1).nonzero()[0, 0])
+                raise AssertionError(f"L{layer} {k} differs at request {request}")
+
+
+def route_evidence(expected):
+    if ("route_ids" in expected) != ("route_weights" in expected):
+        raise ValueError("supply both ordered expert IDs and weights")
+    return "route_ids" in expected
 
 
 def compare(model, data):
@@ -85,16 +161,35 @@ def compare(model, data):
         model.ext["history"].cpu(), torch.cat([src["token"][:, None], src["history"][:, :2]], 1)
     ):
         raise AssertionError("Engram history mismatch")
+    caches = cache_evidence(expected)
+    if caches:
+        cache = cache_rows(model.swa, model.banks, src["position"], src["pages"])
+    routes = route_evidence(expected)
+    if routes:
+        ids = model.taps["route_ids"].cpu()
+        weights = model.taps["route_weights"].cpu()
     rows = []
     for layer in range(40):
+        if caches:
+            check_cache_layer(layer, cache, expected)
         if layer in INDEXED:
             epoch = INDEXED.index(layer)
             for k in ("used", "topk2", "mapped"):
                 if not torch.equal(model.taps[k][epoch].cpu(), expected[k][epoch]):
                     raise AssertionError(f"L{layer} {k} differs")
         errors = {}
-        for k in ("wo", "residual", "moe"):
+        for k in ("wo", "residual"):
             errors[k] = check_rows(f"L{layer} {k}", model.taps[k][layer], expected[k][layer])
+        if routes:
+            ix = ids[layer]
+            if ((ix < 0) | (ix >= 384)).any() or (ix.sort().values.diff() == 0).any():
+                raise AssertionError(f"L{layer} invalid route_ids")
+            if not torch.equal(ix, expected["route_ids"][layer]):
+                raise AssertionError(f"L{layer} route_ids differ")
+            errors["route_weights"] = check_rows(
+                f"L{layer} route_weights", weights[layer], expected["route_weights"][layer]
+            )
+        errors["moe"] = check_rows(f"L{layer} moe", model.taps["moe"][layer], expected["moe"][layer])
         if not torch.equal(model.stats[layer].cpu(), expected["stats"][layer]):
             raise AssertionError(f"L{layer} expert histogram differs")
         rows.append(errors)
@@ -103,6 +198,8 @@ def compare(model, data):
         raise AssertionError("empty output row")
     return dict(
         case="golden",
+        routes_checked=routes,
+        cache_rows_checked=caches,
         layers=rows,
         final_relative_l2=check_rows("final", result, expected["result"]),
         routes=model.stats.cpu().sum(1).tolist(),

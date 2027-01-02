@@ -10,13 +10,18 @@ def validate(mode, records, binary):
     smoke = mode == "ep8"
     if mode not in ("ep8", "golden") or len(records) != 8:
         raise ValueError("one EP8 group required")
-    names = ["base", "changed_l0", "restore"] if smoke else ["golden"]
+    names = ["base", "repack", "changed_l0", "restore", "advance"] if smoke else ["golden"]
     totals = [[0] * 40 for _ in names]
     first = records[0]
+    if first["sparse_policy"] not in ("serial", "paired"):
+        raise ValueError("invalid sparse policy")
+    routes_checked = cache_rows_checked = False
     for rank, r in enumerate(records):
         if r["rank"] != rank or r["synthetic"] is not smoke or r["binary"] != binary:
             raise ValueError("rank, mode or binary mismatch")
-        if any(first[k] != r[k] for k in ("pages", "roots", "provenance")) or r["roots"] not in (2, 40):
+        if any(first[k] != r[k] for k in ("pages", "roots", "provenance", "sparse_policy")) or r[
+            "roots"
+        ] not in (2, 40):
             raise ValueError("mixed bundle or root policy")
         if not smoke and not all(r["provenance"].get(k) for k in ("checkpoint", "reference", "case_id")):
             raise ValueError("missing reference provenance")
@@ -30,12 +35,23 @@ def validate(mode, records, binary):
 
             if not valid(c["final_relative_l2"]):
                 raise ValueError("final mismatch")
+            fields = {"wo", "residual", "moe"}
+            if not smoke:
+                if rank == 0:
+                    routes_checked = c.get("routes_checked", False)
+                    cache_rows_checked = c.get("cache_rows_checked", False)
+                if (
+                    c.get("cache_rows_checked", False) is not cache_rows_checked
+                    or type(cache_rows_checked) is not bool
+                ):
+                    raise ValueError("mixed cache evidence")
+                if c.get("routes_checked", False) is not routes_checked or type(routes_checked) is not bool:
+                    raise ValueError("mixed per-token route evidence")
+                if routes_checked:
+                    fields.add("route_weights")
             if not smoke and (
                 len(c["layers"]) != 40
-                or any(
-                    set(row) != {"wo", "residual", "moe"} or not all(map(valid, row.values()))
-                    for row in c["layers"]
-                )
+                or any(set(row) != fields or not all(map(valid, row.values())) for row in c["layers"])
             ):
                 raise ValueError("invalid layer evidence")
             if len(c["routes"]) != 40:
@@ -45,8 +61,8 @@ def validate(mode, records, binary):
                     raise ValueError("bad route total")
                 totals[idx][layer] += n
         if smoke:
-            a, b, c = [x["output_sha256"] for x in cases]
-            if a != c or a == b:
+            a, repack, b, c, advance = [x["output_sha256"] for x in cases]
+            if a != c or a == b or repack != advance:
                 raise ValueError("perturbation or restore failed")
     if any(n != 8 * 64 * 6 for row in totals for n in row):
         raise ValueError("EP8 routes do not sum to 3072 for every layer")
@@ -57,7 +73,10 @@ def validate(mode, records, binary):
         binary=binary,
         pages=first["pages"],
         roots=first["roots"],
+        sparse_policy=first["sparse_policy"],
         provenance=first["provenance"],
+        routes_checked=routes_checked,
+        cache_rows_checked=cache_rows_checked,
         trace_verified=False,
         service_verified=False,
     )

@@ -2,6 +2,8 @@
 
 **目标**　在昇腾 950DT 上，每个 rank 用一次常驻混合 Kernel 启动，执行 DeepSeek V4.1-Flash 的全部 40 层 Decode 主干。层内覆盖 Attention、MoE 及所需通信，层间在设备端交接状态。高吞吐场景按相同质量和时延限制下的有效输出 token/s/卡验收。
 
+**[v8 代码复核与高吞吐对照](docs/V8_REVIEW.md)**　修复四组 KV 错绑，补齐 HC、Gate、POD 的本地事件回收，增加稀疏双 AIV 分工、连续两步对照、路由和缓存写入检查。
+
 **[v8 主干入口与验收](docs/V8.md)**　[单次启动候选](csrc/target40/backbone_entry.hpp)按真实层型执行 L0–L39，含两次 Engram、三组 C2、L20 的 C1、四次重选、每层 HC、Attention、Gate 和 POD EP8。输入为 embedding，输出为最终归一化隐状态。已做主机回放与局部数值差分。Bisheng 编译、真实权重精度、跨卡重入和吞吐仍待上板。
 
 **自主迭代**　[本地 Agent 提示词](rsi/START.md)和[运行说明](rsi/README.md)面向本地 Claude CLI 与 SSH。优先合编 40 层。独占八卡时加 `--reserved-ep8` 自动跑主干合成回归。单卡回归保留 [L2→L3 数值定位](rsi/l2_l3.md)。继续真实模型、生成和服务吞吐验收。

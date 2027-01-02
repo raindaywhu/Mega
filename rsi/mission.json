@@ -1,7 +1,7 @@
 {
   "base": "HEAD",
   "device_reuse": true,
-  "north_star": "v8 第一优先级是 csrc/backbone40.asc / mega_backbone40 整体编译与预约 EP8 一次前向。L2→L3 等检查仅用于定位并防止回退。DeepSeek V4.1-Flash / 950DT 高吞吐 Decode。直接调用已锁定的上游设备函数，先诊断合编和重入。交付每 rank 一次 launch 执行 L0–39 全部 Attention、MoE 和通信。离线静态 MPMD，同一物理 AIC/AIV 计算分时独占。采用 POD 原生路由 W4A4、共享 FP8、Gate BF16，逐算子核对部署版本。首选每卡 B64、DP8/TP1/EP8。Attention 分波、目的端整批按专家聚合。对齐模型质量、TTFT/TPOT P95 并持续提高有效提交输出 token/s/卡。禁止以代理、单算子或单次图回放结题。",
+  "north_star": "v8 第一优先级是 csrc/backbone40.asc / mega_backbone40 整体编译与预约 EP8 一次前向。L2→L3 等检查仅用于定位并防止回退。DeepSeek V4.1-Flash / 950DT 高吞吐 Decode。直接调用已锁定的上游设备函数，先诊断合编和重入。先读 docs/V8_REVIEW.md，验证 4 个独立 KV 源、HC/Gate/POD 事件回收和五步合成回归。真实权重逐 token 核对路由，配对比较 Gate N64/128、C1 4/1 组和 Sparse paired/serial。交付每 rank 一次 launch 执行 L0–39 全部 Attention、MoE 和通信。离线静态 MPMD，同一物理 AIC/AIV 计算分时独占。采用 POD 原生路由 W4A4、共享 FP8、Gate BF16，逐算子核对部署版本。首选每卡 B64、DP8/TP1/EP8。Attention 分波、目的端整批按专家聚合。对齐模型质量、TTFT/TPOT P95 并持续提高有效提交输出 token/s/卡。禁止以代理、单算子或单次图回放结题。",
   "gates": [
     {
       "name": "l2_l3_kv", "kind": "develop", "layers": [2,3],

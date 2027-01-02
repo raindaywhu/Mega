@@ -4,13 +4,24 @@
 #include "chain_bind.hpp"
 
 namespace mega::v41 {
-__aicore__ inline void run_expert(const ExpertLayer& e,ResidualState state,uintptr_t wo) {
+__aicore__ inline void run_expert(const ExpertLayer& e,ResidualState state,uintptr_t wo,
+                                  uintptr_t trace_ids=0,uintptr_t trace_weights=0) {
     Gate gate{};
     const auto hc=expert_args(e,state,wo,gate);
     hc_expert_b64(hc);
     join_grid();
     gate_b64<true>(gate);
     join_grid();
+#if defined(MEGA_BACKBONE) || defined(MEGA_KV_HOST)
+    if (trace_ids) {
+        if ASC_IS_AIV {
+            asc_vf_call<kv::backbone::copy_routes>(dim3(256,1,1),
+                asc_get_block_idx()*2+asc_get_sub_block_id(),gate.gate.topk_idx,gate.gate.topk_weights,
+                reinterpret_cast<__gm__ int64_t*>(trace_ids),reinterpret_cast<__gm__ float*>(trace_weights));
+        }
+        join_grid();
+    }
+#endif
     // Only the POD stage owns peer progress. A grid join is local to this rank.
     ep8_w4a4<false>(reinterpret_cast<__gm__ bfloat16_t*>(e.moe),
         reinterpret_cast<__gm__ int32_t*>(e.stats),e.weights,64,10.f,e.sym,nullptr,0.f);

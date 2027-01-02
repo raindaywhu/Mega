@@ -5,6 +5,7 @@ extern "C" void replay40(uintptr_t* data,unsigned cols,unsigned r,uint32_t* pack
     assert(mega_backbone40(packed,bytes,partial,kv::online::Bytes,nullptr)==0);
     assert(layer==40 && exps==40 && gates==40 && projections==40 && online_count==3);
     assert(first_count==1 && reuses==3 && engram==2 && full_c1==1 && refreshes==4);
+    assert(joins==(cols==128 ? 359 : 319));
     int refresh=0;
     for(int l=0;l<40;l++) {
         if (full::indexed(l)) refresh=l;

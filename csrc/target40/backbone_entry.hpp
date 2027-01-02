@@ -12,7 +12,7 @@ struct alignas(32) Record {
     AttentionPair attn;
     ExpertLayer expert;
     ResidualState init;
-    uintptr_t zero,engram_w;
+    uintptr_t zero,engram_w,trace_ids,trace_weights;
 };
 constexpr unsigned Words=sizeof(Record)/sizeof(uint32_t);
 struct Encoded { uint32_t data[Words]; };
@@ -27,7 +27,8 @@ __aicore__ inline void pre_attention(const Record& rec,unsigned l,ResidualState 
     auto t=a.table;
     if (l==1 || l==14) {
         if ASC_IS_AIV {
-            asc_vf_call<lookup>(dim3(256,1,1),t,row_id(),unsigned(l==14));
+            asc_vf_call<lookup>(dim3(256,1,1),t,row_id(),unsigned(l==14),
+                                reinterpret_cast<__ubuf__ unsigned*>(1024));
         }
         join_grid();
         if (kv::ptr<int>(t,PACKED_MX)[0]) engram_mx_b64(t,rec.engram_w);
@@ -64,10 +65,6 @@ __aicore__ inline void c1_index(const AttentionPair& a,unsigned l) {
             reinterpret_cast<__gm__ const float*>(a.c2.projection.addr),
             reinterpret_cast<__gm__ const uint16_t*>(q.q),q.cos_sin,q.positions,l==20,
             reinterpret_cast<kv::Scratch>(1024));
-        if (l!=20) {
-            asc_sync_pipe(PIPE_ALL);
-            asc_vf_call<transpose_sf>(dim3(256,1,1),t,row_id());
-        }
     }
     join_grid();
     if (l==20) index_score<true,64,false>(s);
@@ -117,7 +114,8 @@ __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial par
         pre_attention(rec,l,state,x);
         layer_attention(rec.attn,l,partial);
         const auto& e=rec.expert;
-        run_expert(e,e.projection.next,reinterpret_cast<uintptr_t>(rec.attn.layers[0].wo.y));
+        run_expert(e,e.projection.next,reinterpret_cast<uintptr_t>(rec.attn.layers[0].wo.y),
+                   rec.trace_ids,rec.trace_weights);
         state=e.expert.next;
         x=e.moe;
         if (l==39) {
@@ -144,7 +142,7 @@ extern "C" int mega_pack40(uintptr_t* rows,unsigned cols,unsigned rank,unsigned 
                             unsigned stride,void* out,unsigned bytes) {
     using namespace mega::v41;
     using namespace full;
-    if (!rows || cols!=Columns || rank>=8 || !pages || pages>8192 || stride%512 ||
+    if (!rows || (cols!=Columns && cols!=Columns+2) || rank>=8 || !pages || pages>8192 || stride%512 ||
         stride<pages*64 || !out || bytes!=40*sizeof(Record)) return -1;
     for (unsigned l=0;l<40;++l) {
         auto* t=rows+l*cols;
@@ -153,6 +151,22 @@ extern "C" int mega_pack40(uintptr_t* rows,unsigned cols,unsigned rank,unsigned 
         auto* v=z+30;
         auto* tail=v+35;
         if (z[27]!=v[33]) return -3;
+        // Check the physical pointers, independently of Python's bank().
+        // Warmup binds source 2 but disables all long reads. A C2 source
+        // must never share storage with C1 or another live ring.
+        unsigned src=l>=20 ? 20 : l>=14 ? 14 : l>=8 ? 8 : 2;
+        auto* bank=rows+src*cols;
+        constexpr unsigned fields[]={kv::LONG_KV,kv::INDEX_K,kv::PAGES,kv::LENGTH,
+            kv::APPEND,kv::PARTITION,kv::ROPE,kv::RING};
+        for (auto k:fields) {
+            if (k==kv::RING && src==20) continue;
+            if (t[k]!=bank[k]) return -4;
+            if (l==src)
+                for (unsigned prev=2;prev<src;prev+=6)
+                    if (rows[prev*cols+k]==t[k]) return -4;
+        }
+        for (unsigned prev=0;prev<l;++prev)
+            if (rows[prev*cols+kv::SWA]==t[kv::SWA]) return -5;
         void* tensors[kv::COUNT]; void* proj[30];
         for (unsigned i=0;i<kv::COUNT;++i) tensors[i]=reinterpret_cast<void*>(t[i]);
         for (unsigned i=0;i<30;++i) proj[i]=reinterpret_cast<void*>(z[i]);
@@ -162,7 +176,8 @@ extern "C" int mega_pack40(uintptr_t* rows,unsigned cols,unsigned rank,unsigned 
         a.layers[0].qkv.num_slots=64*128;
         a.p.stride_q_b=indexed(l) ? 36864 : 32768;
         a.c2.projection.stride_outer=l<20 ? 1056 : (l==20 ? 544 : 32);
-        Record rec{a,bind_expert(v,rank),{tail[0],tail[1],tail[2],tail[3]},tail[4],tail[5]};
+        Record rec{a,bind_expert(v,rank),{tail[0],tail[1],tail[2],tail[3]},tail[4],tail[5],
+                   cols==Columns ? 0 : tail[7],cols==Columns ? 0 : tail[8]};
         __builtin_memcpy(static_cast<uint8_t*>(out)+l*sizeof(Record),&rec,sizeof(Record));
     }
     return 0;

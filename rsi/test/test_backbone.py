@@ -55,7 +55,7 @@ def table(data, ext):
 
 def test_sparse_descriptors():
     for length in (1, 512, 513, 16384, 16385, 524288):
-        raw = sparse_metadata(length)
+        raw = sparse_metadata(length, paired=False)
         n = min(32, (length + 511) // 512)
         splits = raw[128:].view(-1, 10)
         assert len(splits) == B * n
@@ -150,7 +150,10 @@ def test_c1_append_then_refresh(vf):
     assert torch.equal(d["index"][:, 4096:].view(-1, 64, 4)[page, row], sf)
     old = [d[k].clone() for k in ("long", "index")]
     gain = -x[:, 512:].contiguous()
+    dense_sf = d["qsf"].clone()
+    q.mul_(2)
     call(gain, 0)
+    assert torch.equal(d["qsf"], dense_sf)
     assert all(torch.equal(d[k], v) for k, v in zip(("long", "index"), old, strict=True))
     assert torch.equal(d["weight"], (gain / 64).bfloat16())
     key, sf = ref["pack_key"](
@@ -230,8 +233,12 @@ def test_v8_stage_lifetimes():
     stages = mpmd.backbone_grid(spec)
     edges = {s["id"]: s["reads"] for s in stages}
     assert edges["L39.flash"]["selection"] == "L36.select"
-    assert edges["L24.score"]["key"] == "L20.pack" and edges["L36.score"]["compact"] == "L24.score"
+    assert edges["L24.score"]["L20.key"] == "L20.pack" and edges["L36.score"]["compact"] == "L24.score"
     assert edges["L14.inject"]["moe"] == "L13.ep8" and edges["collapse"]["state"] == "L39.ep8"
+    assert len(stages) == 319
+    for layer in range(2, 40):
+        src = min(20, 2 + 6 * ((layer - 2) // 6))
+        assert edges[f"L{layer}.flash"][f"L{src}.long"] == f"L{src}.pack"
     assert len([s for s in edges if s.endswith(".ep8")]) == 40
     with pytest.raises(ValueError):
         mpmd.backbone_grid({**spec, "layers": 39})
@@ -281,6 +288,7 @@ def test_rank_group_cannot_mix_synthetic_and_reference():
             dict(
                 rank=r,
                 synthetic=True,
+                sparse_policy="paired",
                 roots=2,
                 pages=10,
                 binary="a",
@@ -292,7 +300,7 @@ def test_rank_group_cannot_mix_synthetic_and_reference():
                         routes=[384] * 40,
                         output_sha256=str(name == "changed_l0"),
                     )
-                    for name in ("base", "changed_l0", "restore")
+                    for name in ("base", "repack", "changed_l0", "restore", "advance")
                 ],
             )
             for r in range(8)
@@ -304,6 +312,10 @@ def test_rank_group_cannot_mix_synthetic_and_reference():
         validate("golden", records, "a")
     with pytest.raises(ValueError):
         validate("ep8", records[:7], "a")
+    records[-1]["cases"][4]["output_sha256"] = "wrong"
+    with pytest.raises(ValueError):
+        validate("ep8", records, "a")
+    records = group()
     records[-1]["cases"][1]["routes"][15] = 385
     with pytest.raises(ValueError):
         validate("ep8", records, "a")
@@ -354,6 +366,20 @@ def test_golden_reports_first_bad_layer():
         ),
     )
     assert len(golden.compare(model, data)["layers"]) == 40
+    ids = torch.arange(64 * 6).view(1, 64, 6).repeat(40, 1, 1)
+    weights = torch.full((40, 64, 6), 0.25)
+    taps.update(route_ids=ids, route_weights=weights)
+    data["expected"].update(route_ids=ids.clone(), route_weights=weights.clone())
+    assert golden.compare(model, data)["routes_checked"]
+    # Same expert histogram, two tokens traded all routes.
+    ids[16, :2] = ids[16, :2].flip(0)
+    with pytest.raises(AssertionError, match="L16 route_ids"):
+        golden.compare(model, data)
+    ids[16, :2] = ids[16, :2].flip(0)
+    weights[30, 7, 3] = 0
+    with pytest.raises(AssertionError, match="L30 route_weights"):
+        golden.compare(model, data)
+    weights[30, 7, 3] = 0.25
     data["expected"]["mapped"][5, 11, 0] = -1
     with pytest.raises(AssertionError, match="L28 mapped"):
         golden.compare(model, data)
@@ -406,3 +432,115 @@ def test_bundle_round_trip_stores_requested_rows_only(tmp_path):
     for layer in ENGRAM:
         rows = data["inputs"]["layers"][layer]["engram"]
         assert rows["codes"].shape == (24, 256) and "fetch" not in rows
+
+
+def test_banks_are_independent():
+    from mega.target40.backbone import bank
+
+    assert list(map(bank, range(40))) == [2] * 8 + [8] * 6 + [14] * 6 + [20] * 20
+    for invalid in (-1, 40):
+        with pytest.raises(ValueError):
+            bank(invalid)
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [1] * 64,
+        [513] * 64,
+        [16384] * 64,
+        [524288] * 64,
+        [524288] + [1] * 63,
+        [1, 512, 513, 1537, 16383, 16384, 16385, 524288] * 8,
+        [(17 * i % 32 + 1) * 512 for i in range(64)],
+    ],
+)
+def test_sparse_ownership(lengths):
+    # Decode the physical FIRST pages, VF map offsets, UB-relative scatter
+    # and final GM stores independently of the Python planner.
+    raw = sparse_metadata(lengths)
+    recs = raw[128:].view(-1, 10).tolist()
+    counts = [min(32, (n + 511) // 512) for n in lengths]
+    expected = {(b, j) for b in range(64) for j in range(counts[b])}
+    loads, ops, stores = [], set(), set()
+    for lo, hi, lo2, hi2 in raw[:128].view(32, 4).tolist():
+        assert hi == lo2 == hi2
+        loads.append(hi - lo)
+        own = [0, 0]
+        while lo < hi:
+            base, size = recs[lo][2:4]
+            assert 0 < size <= hi - lo and 0 <= base <= 60 and base % 4 == 0
+            scatters = [set() for _ in range(4)]
+            for i, rec in enumerate(recs[lo : lo + size]):
+                page, ctl, q0, jump, m0, m1, *ranges = rec
+                assert (q0, jump) == (base, size)
+                assert ((ctl >> 4) & 127, (ctl >> 11) & 7) == (64, 4)
+                assert bool(ctl & 16384) == (i == 0) and bool(ctl & 32768) == (i + 1 == size)
+                assert (ctl & 15) in (1, 2, 4, 8)
+                q = (ctl & 15).bit_length() - 1
+                sub = q // 2
+                own[sub] += 1
+                if len(set(counts)) == 1:
+                    assert sub == i % 2  # opposite to FIRST gather
+                b, j = divmod(page, 256)
+                assert b == base + q and j % 8 == 0
+                tile = (b, j // 8)
+                assert tile not in ops
+                ops.add(tile)
+                mapped = (m0, m1)[sub] & 65535
+                assert mapped // 2048 == q % 2 and mapped % 2048 == j * 8
+                begin = recs[lo][6 + q] & 65535
+                scatters[q].add((mapped % 2048 * 8 - begin) // 512)
+            for q, word in enumerate(ranges):
+                start, end = recs[lo][6 + q] & 65535, (word & 65535) + (word >> 16)
+                assert start % 512 == end % 512 == 0 and 0 <= start <= end <= 16384
+                assert scatters[q] == set(range((end - start) // 512))
+                for j in range(start // 512, end // 512):
+                    assert (base + q, j) not in stores
+                    stores.add((base + q, j))
+            lo += size
+        if len(set(counts)) == 1:
+            assert own == [counts[0]] * 2
+    assert ops == stores == expected
+    assert max(loads) - min(loads) <= 1
+
+
+def test_cache_bytes_use_physical_pages_and_separate_scale_plane():
+    from mega.target40 import golden
+    from mega.target40.backbone import BANKS, C2
+
+    g = torch.Generator().manual_seed(7)
+
+    def raw(*shape):
+        return torch.randint(0, 256, shape, dtype=torch.uint8, generator=g)
+
+    pos = torch.arange(64, dtype=I32) + 96
+    pages = {src: torch.randperm(192, dtype=I32, generator=g).view(64, 3) for src in BANKS}
+    swa = [raw(64, 128 * 528) for _ in range(40)]
+    banks = {src: dict(long=raw(192, 64 * 288), index=raw(192, 4352)) for src in BANKS}
+    for src in C2:
+        banks[src]["ring"] = torch.randn(64, 32, 2, 512, generator=g)
+    ref = golden.cache_rows(swa, banks, pos, pages)
+    assert golden.cache_evidence(ref)
+    with pytest.raises(ValueError):
+        golden.cache_evidence({"index_step": ref["index_step"]})
+    for b, n in enumerate(pos.tolist()):
+        for layer in (0, 1, 39):
+            assert torch.equal(ref["swa_step"][layer, b], swa[layer][b].view(128, 528)[n % 128])
+        for k, src in enumerate(BANKS):
+            if k < 3:
+                assert torch.equal(ref["ring_step"][k, b], banks[src]["ring"][b, n % 32])
+                if n % 2 == 0:
+                    assert not ref["long_step"][k, b].any() and not ref["index_step"][k, b].any()
+                    continue
+            j = n if k == 3 else n // 2
+            page = pages[src][b, j // 64]
+            off = j % 64
+            assert torch.equal(ref["long_step"][k, b], banks[src]["long"][page].view(64, 288)[off])
+            raw_page = banks[src]["index"][page]
+            assert torch.equal(ref["index_step"][k, b, :64], raw_page[64 * off : 64 * off + 64])
+            assert torch.equal(ref["index_step"][k, b, 64:], raw_page[4096 + 4 * off : 4100 + 4 * off])
+    got = {k: v.clone() for k, v in ref.items()}
+    got["index_step"][1, 5, 67] ^= 1
+    with pytest.raises(AssertionError, match="L8 index_step differs at request 5"):
+        golden.check_cache_layer(8, got, ref)

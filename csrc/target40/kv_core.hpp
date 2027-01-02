@@ -134,7 +134,7 @@ KV_FN unsigned index_code(float x) {
 // RoPE tail. Scales are interleaved by pair as required by paged MQA.
 KV_FN void pack_query(Table t, unsigned b, KV_GM const float* gain,
                          KV_GM const uint16_t* q, KV_GM const float* rotations,
-                         KV_GM const int32_t* positions) {
+                         KV_GM const int32_t* positions, unsigned sf_slot=QSF) {
     KV_FOR(h,32) {
         // BF16 weights_proj then width^-0.5 * heads^-0.5 = 1/64.
         ptr<uint16_t>(t,WEIGHT)[b*32+h]=round_bf(rounded(gain[h])*(1.f/64));
@@ -153,7 +153,10 @@ KV_FN void pack_query(Table t, unsigned b, KV_GM const float* gain,
             if (absolute(v)>peak) peak=absolute(v);
         }
         unsigned e=ue8(peak/6.f);
-        ptr<uint8_t>(t,QSF)[((g/2)*2048+row)*2+g%2]=uint8_t(e);
+        // Dense MQA consumes column scale pairs. Sparse FIRST/REUSE
+        // consumes row pairs directly, avoiding a second GM/VF pass.
+        unsigned off=sf_slot==QSF ? ((g/2)*2048+row)*2+g%2 : row*4+g;
+        ptr<uint8_t>(t,sf_slot)[off]=uint8_t(e);
         for (unsigned j=0;j<32;j+=2) {
             unsigned d=g*32+j;
             float a=bf16(raw[d]), c=bf16(raw[d+1]);

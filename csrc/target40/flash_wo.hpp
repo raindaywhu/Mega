@@ -49,7 +49,7 @@ __aicore__ inline void drain_flash() {
 
 // This full-grid publication edge covers *both* FP8 output and the subsequent
 // scale transpose. Inter-AIV flag 3 is distinct from Flash (0) and Wo (0,1).
-// Intra-team ID 3 is unused in Flash and only borrowed after Wo's own drain.
+// Callers must also retire intra-team ID 3, notably the HC X ring.
 // Each AIC joins through its two AIVs. This does not synchronize EP peers.
 __aicore__ inline void join_grid() {
     asc_sync_pipe(PIPE_ALL);

@@ -50,17 +50,19 @@ def backbone_grid(spec):
         if layer in spec["c2"] or layer == 20 or layer in spec["refresh"]:
             proj = stage(prefix + "project", {"x": hc}, ["proj"])
             fresh = layer <= 20
+            if fresh:
+                long_slot, key_slot = prefix + "long", prefix + "key"
             pack = stage(
                 prefix + "pack",
                 {"proj": proj, "q": qkv},
-                ["query", "long", "key"] if fresh else ["query"],
+                ["query", long_slot, key_slot] if fresh else ["query"],
                 "AIV",
             )
             if fresh:
                 source = pack
             args = {"query": pack}
             if layer <= 24:
-                args["key"] = source
+                args[key_slot] = source
             if layer >= 24:
                 args["blocks"] = blocks
             if layer > 24:
@@ -78,7 +80,8 @@ def backbone_grid(spec):
                 blocks = selection
         reads = {"q": qkv, prefix + "swa": qkv}
         if layer >= 2:
-            reads.update(long=source, selection=selection)
+            reads[long_slot] = source
+            reads["selection"] = selection
         flash = stage(prefix + "flash", reads, ["context", "sf"])
         wo = stage(prefix + "wo", {"context": flash, "sf": flash}, ["wo"])
         root = f"pod{layer % spec['roots']}"
