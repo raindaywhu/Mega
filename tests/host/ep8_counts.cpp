@@ -22,6 +22,22 @@ static_assert(kWorkspace.num_aligned_bytes == 299892736);
 static_assert(kNumAICores == 32 && kL2SectorBytes == 128);
 static_assert(layout::kNumMaxExperts == 1024 && layout::kCountArrivalBit == (1u << 24));
 
+// Host counterexample to the diagnostic that continued after a timed-out
+// poll. Use the real predicate, clear and mask. Never bypass a device wait.
+static unsigned after_break(uint32_t& word, bool& missing, uint32_t late=0) {
+    volatile uint32_t* recv_count_ptr=&word;
+    uint32_t prefix=0;
+    missing=false;
+    // Interleave a late publication between the last failed poll and the clear.
+#define DG_SIMT_WAIT_UNTIL(pred, unused) do { \
+    while (!(pred)) { missing=true; break; } \
+    if (missing && late) *recv_count_ptr=late; \
+} while (0)
+    #include "poll.inc"
+#undef DG_SIMT_WAIT_UNTIL
+    return prefix;
+}
+
 int main() {
     using std::min;
     using std::max;
@@ -60,6 +76,19 @@ int main() {
         }
     }
     assert(sent.size()==3072);
+    uint32_t word=0;
+    bool missing=false;
+    assert(after_break(word,missing)==0 && missing);
+    assert(after_break(word,missing,layout::kCountArrivalBit | 64u)==0 && missing && word==0);
+    word=layout::kCountArrivalBit;
+    assert(after_break(word,missing)==0 && !missing && word==0);
+    word=layout::kCountArrivalBit | 64u;
+    assert(after_break(word,missing)==64 && !missing && word==0);
+
+    // Drop one complete (source, sender core) group at a time. Track the
+    // DISTINCT receiver cores that could not reach 497 on clean counters.
+    using Sender=std::pair<unsigned,unsigned>;
+    std::map<Sender,std::map<unsigned,std::set<unsigned>>> receivers;
     // Group actual generated stores by destination and aligned physical sector.
     std::map<Key,std::set<unsigned>> owners;
     for (const auto& [key,record]:sent)
@@ -78,6 +107,7 @@ int main() {
             assert(it!=sent.end());
             auto [sender,value]=it->second;
             assert(sender==(dst*48+local_expert_idx)/32);
+            receivers[{src_rank_idx,sender}][dst].insert(core_idx);
             unsigned publishers=owners.at({dst,off/kL2SectorBytes}).size();
             assert(publishers==((dst%2 && local_expert_idx<32) ? 2u : 1u));
             split+=publishers==2;
@@ -88,6 +118,16 @@ int main() {
         }
     }
     assert(sent.empty() && bypass==256 && empty==2688 && split==1024);
+    assert(receivers.size()==96);
+    unsigned dual=0;
+    for (const auto& entry:receivers) {
+        const auto& targets=entry.second;
+        assert(targets.size()==1 || targets.size()==2);
+        dual+=targets.size()==2;
+        for (const auto& target:targets)
+            assert(target.second.size()==32/targets.size());
+    }
+    assert(dual==32);
     std::printf("host_only words=3072 bypass=%u zero_count=%u count_offset=%llu\n",
                 bypass,empty,(unsigned long long)kWorkspace.expert_recv_count.offset);
 }

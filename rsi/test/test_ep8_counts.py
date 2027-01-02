@@ -45,6 +45,7 @@ def test_metadata_addresses(tmp_path):
                 ("experts", 193, 194),
                 ("send", 339, 344),
                 ("recv", 408, 411),
+                ("poll", 412, 415),
             ):
                 (tmp_path / f"{part}.inc").write_text("\n".join(text.splitlines()[start - 1 : end]) + "\n")
         else:
