@@ -14,7 +14,7 @@ inline bool valid_attention(void** t, unsigned count, uint64_t* mirror, unsigned
 }
 inline AttentionPair bind_attention(void** t, uint64_t* mirror, unsigned pages,
                                     unsigned pitch, unsigned ipitch, unsigned wpitch,
-                                    unsigned stride, void** z, aclrtStream stream) {
+                                    unsigned stride, void** z, aclrtStream stream, unsigned layers=2) {
     // z follows mega/target40/attention.py. Every layer has private weights
     // and output taps. Only dead temporaries are overwritten.
     AttentionPair a{{},{},{},bind_score(t,pages,ipitch,stride),mirror,
@@ -28,7 +28,7 @@ inline AttentionPair bind_attention(void** t, uint64_t* mirror, unsigned pages,
     a.p.stride_kv_block = wpitch;
     a.p.stride_extra_kv_block = pitch;
     a.layers[1].wo = a.layers[0].wo;
-    for (unsigned l=0;l<2;++l) {
+    for (unsigned l=0;l<layers;++l) {
         auto& q = a.layers[l].qkv;
         q.x = static_cast<fp8_e4m3*>(z[0]) + l*64*5120;
         q.x_sf = static_cast<int16_t*>(z[1]) + l*80*64;

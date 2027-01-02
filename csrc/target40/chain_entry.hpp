@@ -4,8 +4,7 @@
 #include "chain_bind.hpp"
 
 namespace mega::v41 {
-__aicore__ inline void post_wo(const ExpertLayer& e,ResidualState state,uintptr_t wo,
-                              uintptr_t fp8,uintptr_t sf) {
+__aicore__ inline void run_expert(const ExpertLayer& e,ResidualState state,uintptr_t wo) {
     Gate gate{};
     const auto hc=expert_args(e,state,wo,gate);
     hc_expert_b64(hc);
@@ -16,6 +15,11 @@ __aicore__ inline void post_wo(const ExpertLayer& e,ResidualState state,uintptr_
     ep8_w4a4<false>(reinterpret_cast<__gm__ bfloat16_t*>(e.moe),
         reinterpret_cast<__gm__ int32_t*>(e.stats),e.weights,64,10.f,e.sym,nullptr,0.f);
     join_grid();
+}
+
+__aicore__ inline void post_wo(const ExpertLayer& e,ResidualState state,uintptr_t wo,
+                              uintptr_t fp8,uintptr_t sf) {
+    run_expert(e,state,wo);
     hc_b64<false>(projection_args(e,fp8,sf));
     join_grid();
 }

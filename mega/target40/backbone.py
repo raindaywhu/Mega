@@ -1,0 +1,388 @@
+"""One B64 decode step, V4.1-Flash. All tensor allocation and admission are outside launch."""
+
+import ctypes as ct
+
+import torch
+
+from .attention import AttentionV7
+from .kv import B, score_partition
+
+BF, I32, U, F, S = torch.bfloat16, torch.int32, torch.uint8, torch.float32, torch.int16
+C2 = (2, 8, 14)
+BANKS = (*C2, 20)
+INDEXED = (*BANKS, 24, 28, 32, 36)
+ENGRAM = (1, 14)
+ATT = ("wa", "wa_sf", "wb", "wb_sf", "qw", "kw", "sink", "wv", "wv_sf", "o", "o_sf")
+HC = dict(fn=(F, 24, 20480), scales=(F, 3), bases=(F, 24), gamma=(BF, 5120))
+EXPERT = dict(router=(BF, 384, 5120), bias=(F, 384))
+POD = []
+for shared in (False, True):
+    for n, k in ((4608, 5120), (5120, 2304)):
+        dims = (() if shared else (48,)) + (n // 256,)
+        POD.extend(
+            [
+                (torch.float8_e4m3fn if shared else torch.int8, *dims, 256, k if shared else k // 2),
+                (S, *dims, k // 64, 256),
+            ]
+        )
+EXT = dict(
+    blocks=(I32, B, 2048),
+    valid=(I32, B),
+    starts=(I32, B, 2048),
+    mapping=(S, B, 2048),
+    splits=(I32, 128 + 64 * 32 * 10),
+    compact=(U, B, 16384, 68),
+    row_sf=(S, B, 32, 2),
+    history=(I32, B, 3),
+    factors=(torch.int64, 4),
+    moduli=(I32, 24),
+    origins=(I32, 24),
+    tags=(I32, 4096),
+    codes=(torch.int8, 4096, 256),
+    scales=(F, 4096, 8),
+    mask=(I32, B),
+    error=(I32, 2, B, 24),
+    emb=(BF, B, 6144),
+    eproj=(F, B, 25600),
+    qk=(F, 4, 5120),
+    material=(BF, B, 4, 5120),
+    final_weight=(BF, 5120),
+    result=(BF, B, 5120),
+    token=(I32, B),
+    packed_mx=(I32, 8),
+    emb_sf=(S, 96, 64),
+    proj_sf=(S, 16),
+)
+CPU = torch.device("cpu")
+
+
+def check(x, spec, key, device=CPU):
+    dt, *shape = spec
+    if (
+        not isinstance(x, torch.Tensor)
+        or x.device != device
+        or x.dtype != dt
+        or list(x.shape) != shape
+        or not x.is_contiguous()
+    ):
+        raise ValueError(f"{key} must be contiguous {dt} {shape} on {device}")
+    return x
+
+
+def sparse_metadata(max_length):
+    """Two SplitKVRanges per team. One query per range, no cross-request merging."""
+    if not 1 <= max_length <= 524288:
+        raise ValueError("invalid C1 extent")
+    n = min(32, (max_length + 511) // 512)
+    data = [v for b in range(B) for v in (b * n, (b + 1) * n)]
+    for b in range(B):
+        for j in range(n):
+            control = 1 | (64 << 4) | (1 << 11) | ((j == 0) << 14) | ((j + 1 == n) << 15)
+            data.extend([b * 256 + j * 8, control, b, n, j * 64, 0, (512 << 16) + j * 512, 0, 0, 0])
+    return torch.tensor(data, dtype=I32)
+
+
+def admission(token, history, mask, table):
+    """Compute required raw row IDs and open-addressed slots before any rank enters POD."""
+    for k, x in dict(token=token, history=history, mask=mask).items():
+        check(x, EXT[k], k)
+    factors, moduli, origins = (check(table[k], EXT[k], k) for k in ("factors", "moduli", "origins"))
+    if (history < 0).any() or (token < 0).any() or not ((mask == 0) | (mask == 1)).all():
+        raise ValueError("invalid compressed ids or mask")
+    if (moduli <= 0).any() or (origins < 0).any() or (moduli.long() + origins > 2**31 - 1).any():
+        raise ValueError("bad Engram bucket range")
+    seq = torch.cat([token[:, None], history], 1).long()
+    if any(
+        v < 1 or v % 2 != 1 or v * int(seq[:, j].max()) >= 2**63 for j, v in enumerate(factors.tolist())
+    ):
+        raise ValueError("invalid or overflowing Engram multiplier")
+    products = seq * factors
+    x = products[:, 0]
+    keys = []
+    for j in range(1, 4):
+        x = x ^ products[:, j]
+        keys.append(x)
+    ids = torch.stack(keys, 1).repeat_interleave(8, 1) % moduli + origins
+    tags = [-1] * 4096
+    slots = []
+    unique = ids[mask == 0].unique(sorted=True)
+    for i in unique.tolist():
+        p = ((i * 2654435761) & 0xFFFFFFFF) >> 20
+        while tags[p] != -1:
+            p = (p + 1) & 4095
+        tags[p] = i
+        slots.append(p)
+    return torch.tensor(tags, dtype=I32), torch.tensor(slots, dtype=torch.long), unique
+
+
+def cached_rows(token, history, mask, table, device):
+    tags, slots, ids = admission(token, history, mask, table)
+    # Loader receives sorted unique local table row IDs. Check the returned IDs,
+    # including their order. Missing rows must not silently become zero vectors.
+    got, codes, scales = table["fetch"](ids.clone())
+    if not torch.equal(check(got, (torch.long, len(ids)), "ids"), ids):
+        raise ValueError("missing or reordered Engram rows")
+    packed = "projection_sf" in table
+    if packed:
+        check(codes, (torch.float8_e4m3fn, len(ids), 256), "MXFP8 codes")
+        check(scales, (S, len(ids), 4), "UE8M0 pairs")
+        if (scales.view(U) == 255).any() or ((codes.view(U) & 127) == 127).any():
+            raise ValueError("nonfinite Engram MXFP8")
+        codes = codes.view(torch.int8)
+    else:
+        check(codes, (torch.int8, len(ids), 256), "codes")
+        check(scales, (F, len(ids), 8), "scales")
+        if not torch.isfinite(scales).all() or (scales <= 0).any():
+            raise ValueError("invalid Engram scales")
+    data = {k: table[k] for k in ("factors", "moduli", "origins")}
+    data.update(
+        tags=tags,
+        codes=torch.zeros(4096, 256, dtype=torch.int8).index_copy_(0, slots, codes),
+        scales=torch.zeros(4096, scales.size(1), dtype=scales.dtype).index_copy_(0, slots, scales),
+        packed_mx=torch.full((8,), int(packed), dtype=I32),
+    )
+    return {k: x.to(device) for k, x in data.items()}
+
+
+def bank(layer):
+    return max((layer for layer in BANKS if layer <= layer), default=2)
+
+
+def alloc(spec, device):
+    return {k: torch.empty(shape, dtype=dt, device=device) for k, (dt, *shape) in spec.items()}
+
+
+class Backbone40:
+    """Own KV, SWA, scratch, descriptor records and references until completion.
+
+    Fill caches (including the C2 rings) before prepare. Only metadata and
+    admission change each step. No cache ownership transfer across streams.
+    """
+
+    def __init__(self, *, pages, device, rank, library="build/backbone40.so", capture=False):
+        if not 0 <= rank < 8:
+            raise ValueError("bad EP8 rank")
+        self.rank = rank
+        self.base = base = AttentionV7(
+            device=device, pages=pages, library=library, padding=(0, 0, 0), reserve_scores=True
+        )
+        self.device = d = base.device
+        self.lib = lib = base.lib
+        ptr, num = ct.c_void_p, ct.c_uint
+        lib.mega_record_bytes.restype = num
+        lib.mega_pack40.argtypes = [ptr, num, num, num, num, ptr, num]
+        lib.mega_backbone40.argtypes = [ptr, num, ptr, num, ptr]
+        self.ready = False
+        self.pages = pages
+        self.stride = (pages + 7) // 8 * 512
+        self.t = base.data.copy()
+        if self.stride != base.stride:
+            self.t["logits"] = torch.empty(B, self.stride, dtype=BF, device=d)
+        self.ext = alloc(EXT, d)
+        self.ext["mapping"].copy_(torch.arange(2048, dtype=S).expand(B, -1).contiguous())
+        self.banks = {}
+        for src in BANKS:
+            names = ["long", "index", "pages", "length", "partition", "append", "rope"]
+            if src in C2:
+                names.append("ring")
+            self.banks[src] = {k: self.t[k] if src == 2 else torch.empty_like(self.t[k]) for k in names}
+        # Golden runs retain destinations by rebinding their native pointers.
+        # No debug copy kernel or host callback in the forward pass.
+        self.taps = {}
+        if capture:
+            self.taps = alloc(
+                dict(
+                    wo=(BF, 40, B, 5120),
+                    moe=(BF, 40, B, 5120),
+                    residual=(BF, 40, B, 4, 5120),
+                    topk2=(I32, 8, B, 512),
+                    mapped=(I32, 8, B, 512),
+                    used=(I32, 8, B),
+                ),
+                d,
+            )
+        self.swa = [torch.empty(B, 128 * 528, dtype=U, device=d) for _ in range(40)]
+        self.stats = torch.empty(40, 48, dtype=I32, device=d)
+        self.moe = torch.empty(B, 5120, dtype=BF, device=d)
+        self.gate_tmp = torch.empty(B, 384, device=d)
+
+        def scratch():
+            return list(
+                alloc(
+                    dict(
+                        h=(BF, B, 4, 5120),
+                        pre=(F, B, 4),
+                        post=(F, B, 4),
+                        comb=(F, B, 4, 4),
+                        y=(BF, B, 5120),
+                        work=(U, 53248),
+                    ),
+                    d,
+                ).values()
+            )
+
+        self.ffn, self.att = scratch(), scratch()
+        self.init = [
+            torch.empty(B, 4, 5120, dtype=BF, device=d),
+            torch.tensor([[1.0, 0.0, 0.0, 0.0]]).repeat(B, 1).to(d),
+            torch.zeros(B, 4, device=d),
+            torch.eye(4).repeat(B, 1, 1).to(d),
+            torch.zeros(B, 5120, dtype=BF, device=d),
+        ]
+        self.warm = dict(
+            used=torch.zeros(B, dtype=I32, device=d), mapped=torch.full((B, 512), -1, dtype=I32, device=d)
+        )
+        self.mirror = torch.empty(40, 56, dtype=torch.int64, device=d)
+        self.records = torch.empty(40 * lib.mega_record_bytes(), dtype=U, device=d)
+
+    def metadata(self, pos, pages, rope):
+        check(pos, (I32, B), "position")
+        if (pos < 0).any() or (pos >= self.pages * 64).any():
+            raise ValueError("position outside KV capacity")
+        idx = torch.arange(B, dtype=I32)
+        self.t["owners"].copy_(idx)
+        self.base.z["pos"].copy_(idx)
+        self.t["swa_idx"][0].copy_(idx * 128 + pos % 128)
+        slot = torch.arange(128, dtype=I32)
+        self.base.z["sw_ids"][0].copy_(torch.where(slot <= pos[:, None], idx[:, None] * 128 + slot, -1))
+        splits = sparse_metadata(int(pos.max()) + 1)
+        self.ext["splits"][: splits.numel()].copy_(splits)
+        for src, t in self.banks.items():
+            ids = check(pages[src], (I32, B, self.pages), "pages")
+            if ids.min() < 0 or ids.max() >= ids.numel() or ids.unique().numel() != ids.numel():
+                raise ValueError("shared or invalid page map")
+            n = (pos + 1) // (2 if src in C2 else 1)
+            t["length"].copy_(n)
+            t["append"].copy_(pos % 2 if src in C2 else torch.ones_like(pos))
+            t["partition"].copy_(score_partition(n))
+            t["pages"].copy_(ids)
+            t["rope"].copy_(check(rope[src], (F, B, 64), "source RoPE", self.device))
+
+    def prepare(
+        self,
+        *,
+        embedding,
+        token,
+        history,
+        mask,
+        position,
+        pages,
+        rope,
+        rotation,
+        layers,
+        roots,
+        final_weight,
+    ):
+        self.ready = False
+        d = self.device
+        if (
+            len(layers) != 40
+            or len(roots) not in (2, 40)
+            or len({x.buffer.data_ptr() for x, _ in roots}) != len(roots)
+        ):
+            raise ValueError("expected 40 layers and 2 or 40 distinct registered roots")
+        self.roots = roots
+        for buf, delta in roots:
+            check(delta, (torch.int64, 8), "peer deltas", d)
+            if buf.buffer.device != d or not buf.buffer.is_contiguous() or not buf.buffer.nbytes:
+                raise ValueError("bad POD buffer")
+        self.metadata(position, pages, rope)
+        self.init[0].copy_(check(embedding, (BF, B, 5120), "embedding", d)[:, None, :].expand(-1, 4, -1))
+        for k, x in dict(token=token, history=history, mask=mask).items():
+            self.ext[k].copy_(check(x, EXT[k], k))
+        self.ext["final_weight"] = check(final_weight, (BF, 5120), "final norm", d)
+        self.stats.zero_()
+        self.ext["error"].fill_(-1)
+        self.ext["result"].fill_(float("nan"))
+        for value in self.taps.values():
+            value.fill_(float("nan") if value.is_floating_point() else -2)
+        self.refs = []
+        for layer, w in enumerate(layers):
+            t = {**self.t, **self.banks[bank(layer)], "swa": self.swa[layer], **self.ext}
+            if layer < 2:
+                t.update(self.warm)
+            z = self.base.z.copy()
+            moe, ffn = self.moe, self.ffn
+            if self.taps:
+                z["out"] = self.taps["wo"][layer]
+                moe = self.taps["moe"][layer]
+                ffn = [self.taps["residual"][layer], *self.ffn[1:]]
+                if layer >= 2:
+                    epoch = max(i for i, src in enumerate(INDEXED) if src <= layer)
+                    for key in ("topk2", "mapped", "used"):
+                        t[key] = self.taps[key][epoch]
+            z.update(c2_x=self.att[4], rotation=check(rotation[layer], (F, B, 64), "rotation", d))
+            for k in ATT:
+                ref = z[k]
+                shape = ref.shape[1:]
+                n = 36864 if layer in INDEXED else 32768
+                if k == "wb":
+                    shape = (n, 1280)
+                if k == "wb_sf":
+                    shape = (20, n)
+                z[k] = check(w[k], (ref.dtype, *shape), f"L{layer} {k}", d)
+            if layer in INDEXED:
+                n = 1056 if layer in C2 else 544 if layer == 20 else 32
+                z["c2_weight"] = check(w["project"], (BF, n, 5120), "project", d)
+            if layer in BANKS:
+                for k in ("norm", "knorm", "wk"):
+                    t[k] = check(w[k], (t[k].dtype, *t[k].shape), k, d)
+            ew = self.init[4]
+            if layer in ENGRAM:
+                table = w["engram"]
+                t.update(cached_rows(token, history, mask, table, d))
+                t["qk"] = check(table["qk"], EXT["qk"], "qk", d)
+                dtype = BF
+                if "projection_sf" in table:
+                    dtype = torch.float8_e4m3fn
+                    t["proj_sf"] = check(table["projection_sf"], (S, 96, 25600), "Engram projection sf", d)
+                ew = check(table["projection"], (dtype, 25600, 6144), "Engram projection", d)
+            buf, delta = roots[layer % len(roots)]
+            pod = [check(x, spec, "native POD weight", d) for x, spec in zip(w["pod"], POD, strict=True)]
+
+            def weights(group, spec):
+                return [check(group[k], shape, k, d) for k, shape in spec.items()]
+
+            expert = [
+                buf.buffer,
+                delta,
+                *pod,
+                moe,
+                self.stats[layer],
+                *weights(w, EXPERT),
+                self.gate_tmp,
+                *weights(w["ffn"], HC),
+                *ffn,
+                *weights(w["attention"], HC),
+                *self.att,
+            ]
+            self.refs.append([*t.values(), *z.values(), *expert, *self.init, ew, self.mirror[layer]])
+        self.rows = torch.tensor([[x.data_ptr() for x in seq] for seq in self.refs], dtype=torch.int64)
+        self.mirror[:, :54].copy_(self.rows[:, :54].contiguous())
+        record = torch.empty_like(self.records, device="cpu")
+        rc = self.lib.mega_pack40(
+            self.rows.data_ptr(),
+            self.rows.shape[1],
+            self.rank,
+            self.pages,
+            self.stride,
+            record.data_ptr(),
+            record.nbytes,
+        )
+        if rc:
+            raise ValueError(f"record pack failed {rc}")
+        self.records.copy_(record)
+        self.ready = True
+
+    def launch(self):
+        if not self.ready or self.base.on_cpu:
+            raise RuntimeError("prepare a fresh NPU step first")
+        self.ready = False
+        stream = torch.npu.current_stream(self.device).npu_stream
+        partial = self.base.partial
+        rc = self.lib.mega_backbone40(
+            self.records.data_ptr(), self.records.nbytes, partial.data_ptr(), partial.nbytes, stream
+        )
+        if rc:
+            raise RuntimeError(f"mega_backbone40 failed {rc}")
+        return self.ext["result"]

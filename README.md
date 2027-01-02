@@ -2,7 +2,9 @@
 
 **目标**　在昇腾 950DT 上，每个 rank 用一次常驻混合 Kernel 启动，执行 DeepSeek V4.1-Flash 的全部 40 层 Decode 主干。层内覆盖 Attention、MoE 及所需通信，层间在设备端交接状态。高吞吐场景按相同质量和时延限制下的有效输出 token/s/卡验收。
 
-**自主迭代**　[本地 Agent 交接指令](rsi/START.md)和[运行说明](rsi/README.md)可启动本地 Claude CLI 经 SSH 上板。默认任务从 [L2 Full → L3 Reuse 真实跨层计算](rsi/l2_l3.md)开始，扩展到 L0–39、跨卡通信、整步生成和吞吐对照。仓库尚未实现完整 40 层模型入口，开发检查点不能作为模型验收。
+**[v8 主干入口与验收](docs/V8.md)**　[单次启动候选](csrc/target40/backbone_entry.hpp)按真实层型执行 L0–L39，含两次 Engram、三组 C2、L20 的 C1、四次重选、每层 HC、Attention、Gate 和 POD EP8。输入为 embedding，输出为最终归一化隐状态。已做主机回放与局部数值差分。Bisheng 编译、真实权重精度、跨卡重入和吞吐仍待上板。
+
+**自主迭代**　[本地 Agent 提示词](rsi/START.md)和[运行说明](rsi/README.md)面向本地 Claude CLI 与 SSH。优先合编 40 层。独占八卡时加 `--reserved-ep8` 自动跑主干合成回归。单卡回归保留 [L2→L3 数值定位](rsi/l2_l3.md)。继续真实模型、生成和服务吞吐验收。
 
 **[v7 设备候选与实测步骤](docs/V7.md)**　单卡可分开对比去诊断和在线 Top512。独立 EP8 入口把 L2 WoB、mHC、BF16 Gate、W4A4 路由与 FP8 共享专家接到 L3，并执行 L3 专家链。已通过离线差分和参数检查，尚未实机编译和验证。参见[最新总控提示词](rsi/START.md)。
 

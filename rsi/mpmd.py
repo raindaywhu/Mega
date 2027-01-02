@@ -16,6 +16,79 @@ def _name(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def backbone_grid(spec):
+    """Expand v8 stage ownership. The external POD epoch protocol needs separate EP8 evidence."""
+    expected = dict(
+        program="decode40",
+        c2=[2, 8, 14],
+        c1=20,
+        refresh=[24, 28, 32, 36],
+        engram=[1, 14],
+        layers=40,
+        roots=2,
+    )
+    if spec != expected:
+        raise ValueError("unexpected V4.1-Flash layer or root schedule")
+    stages = []
+
+    def stage(name, reads=None, writes=(), unit="mix"):
+        after = [stages[-1]["id"]] if stages else []
+        stages.append(dict(id=name, unit=unit, after=after, reads=reads or {}, writes=list(writes)))
+        return name
+
+    prev = blocks = compact = source = selection = None
+    for layer in range(40):
+        prefix = f"L{layer}."
+        prior = {"state": prev, "moe": prev} if layer else {}
+        if layer in spec["engram"]:
+            lookup = stage(prefix + "lookup", writes=["emb"], unit="AIV")
+            proj = stage(prefix + "engram", {"emb": lookup}, ["proj"])
+            mixed = stage(prefix + "inject", {**prior, "proj": proj}, ["mixed"], "AIV")
+            prior = {"state": prev, "mixed": mixed}
+        hc = stage(prefix + "att_hc", prior, ["att", "x"])
+        qkv = stage(prefix + "qkv", {"x": hc}, ["q", prefix + "swa"])
+        if layer in spec["c2"] or layer == 20 or layer in spec["refresh"]:
+            proj = stage(prefix + "project", {"x": hc}, ["proj"])
+            fresh = layer <= 20
+            pack = stage(
+                prefix + "pack",
+                {"proj": proj, "q": qkv},
+                ["query", "long", "key"] if fresh else ["query"],
+                "AIV",
+            )
+            if fresh:
+                source = pack
+            args = {"query": pack}
+            if layer <= 24:
+                args["key"] = source
+            if layer >= 24:
+                args["blocks"] = blocks
+            if layer > 24:
+                args["compact"] = compact
+            score = stage(prefix + "score", args, ["scores", "compact"] if layer == 24 else ["scores"])
+            if layer == 24:
+                compact = score
+            selection = stage(
+                prefix + "select",
+                {"scores": score, **({"blocks": blocks} if layer > 20 else {})},
+                ["selection", "blocks"] if layer == 20 else ["selection"],
+                "AIV",
+            )
+            if layer == 20:
+                blocks = selection
+        reads = {"q": qkv, prefix + "swa": qkv}
+        if layer >= 2:
+            reads.update(long=source, selection=selection)
+        flash = stage(prefix + "flash", reads, ["context", "sf"])
+        wo = stage(prefix + "wo", {"context": flash, "sf": flash}, ["wo"])
+        root = f"pod{layer % spec['roots']}"
+        pack = stage(prefix + "expert_hc", {"wo": wo, "att": hc}, ["ffn", "dual", root])
+        gate = stage(prefix + "gate", {"dual": pack}, ["routes"])
+        prev = stage(prefix + "ep8", {"routes": gate, root: pack, "ffn": pack}, ["state", "moe"])
+    stage("collapse", {"state": prev, "moe": prev}, ["history", "output"], "AIV")
+    return stages
+
+
 def expand_grid(stages):
     """Expand one rank's explicit grid joins without assuming list order.
 
@@ -73,7 +146,10 @@ def verify(jobs):
             or not all(map(_name, jobs["entries"]))
         ):
             raise ValueError("invalid grid plan")
-        return {entry: verify(expand_grid(stages)) for entry, stages in jobs["entries"].items()}
+        return {
+            entry: verify(expand_grid(backbone_grid(stages) if entry == "mega_backbone40" else stages))
+            for entry, stages in jobs["entries"].items()
+        }
     if not isinstance(jobs, list) or not jobs:
         raise ValueError("provide a nonempty MPMD job list")
     graph, by_id = {}, {}
@@ -101,7 +177,7 @@ def verify(jobs):
         graph[name] = job.get("after", [])
         by_id[name] = job
     for name, deps in graph.items():
-        missing = set(deps) - graph.keys()
+        missing = {dep for dep in deps if dep not in graph}
         if missing:
             raise ValueError(f"{name}: unknown dependencies {sorted(missing)}")
     try:

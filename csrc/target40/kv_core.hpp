@@ -132,14 +132,12 @@ KV_FN unsigned index_code(float x) {
 // L2 Q-B returns [64, 32768+4096]. Leave the 64 attention heads in place.
 // Each active lane packs one index head's 32-channel group, using its own
 // RoPE tail. Scales are interleaved by pair as required by paged MQA.
-KV_FN void pack_index(Table t, unsigned b, KV_GM const float* projected,
+KV_FN void pack_query(Table t, unsigned b, KV_GM const float* gain,
                          KV_GM const uint16_t* q, KV_GM const float* rotations,
                          KV_GM const int32_t* positions) {
-    auto* c2 = projected+uint64_t(b)*1056;
-
     KV_FOR(h,32) {
         // BF16 weights_proj then width^-0.5 * heads^-0.5 = 1/64.
-        ptr<uint16_t>(t,WEIGHT)[b*32+h]=round_bf(rounded(c2[1024+h])*(1.f/64));
+        ptr<uint16_t>(t,WEIGHT)[b*32+h]=round_bf(rounded(gain[h])*(1.f/64));
     }
     auto* rope = rotations+uint64_t(positions[b])*64;
     KV_FOR(i,128) {
@@ -166,6 +164,11 @@ KV_FN void pack_index(Table t, unsigned b, KV_GM const float* projected,
     }
 }
 
+KV_FN void pack_index(Table t, unsigned b, KV_GM const float* projected,
+                         KV_GM const uint16_t* q, KV_GM const float* rotations,
+                         KV_GM const int32_t* positions) {
+    pack_query(t,b,projected+uint64_t(b)*1056+1024,q,rotations,positions);
+}
 KV_FN void store_index(Scratch src, KV_GM uint8_t* page, unsigned row) {
     // DeepGEMM paged layout without the optional Ascend shuffle.
     // 64 x 64 data bytes followed by a separate 64 x 4 scale plane.
@@ -203,6 +206,26 @@ KV_FN void store_window_fp8(Table t, unsigned b, unsigned layer, unsigned pitch)
     }
 }
 
+KV_FN void publish_latent(Table t,unsigned b,unsigned pages,unsigned pitch,unsigned ipitch,
+                           float eps,Scratch tmp) {
+    rms<512>(tmp, tmp+640, ptr<uint16_t>(t,NORM), eps);
+    auto* rope = ptr<float>(t,ROPE) + b*64;
+    KV_FOR(i, 128) {
+        auto* w = ptr<uint16_t>(t, WK) + i*512;
+        float sum = 0;
+        for (unsigned j=0; j<512; ++j) sum += bf16(w[j])*tmp[j];
+        tmp[512+i] = rounded(sum);
+    }
+    KV_SYNC();
+    rms<128>(tmp+512, tmp+640, ptr<uint16_t>(t,KNORM), eps);
+    KV_FOR(i, 512) tmp[1152+i] = i<448 ? tmp[i] : rotate(tmp[i],tmp[i^1],i,rope);
+    KV_FOR(i, 128) tmp[640+i] = i<64 ? tmp[512+i] : rotate(tmp[512+i],tmp[512+(i^1)],i,rope);
+    KV_SYNC();
+    unsigned id = physical(t,b,pages,ptr<unsigned>(t,LENGTH)[b]-1);
+    store_c2_mxfp4(tmp+1152, ptr<uint8_t>(t,LONG_KV)+addr(id,pitch));
+    store_index(tmp+640,ptr<uint8_t>(t,INDEX_K)+uint64_t(id/64)*ipitch,id%64);
+}
+
 KV_FN void produce_row(Table t, unsigned b, unsigned pages, unsigned pitch, unsigned ipitch,
                    unsigned wpitch, float eps, Scratch tmp, KV_GM const float* curr) {
     if (wpitch) store_window_fp8(t, b, 0, wpitch);
@@ -221,22 +244,7 @@ KV_FN void produce_row(Table t, unsigned b, unsigned pages, unsigned pitch, unsi
         tmp[i] = rounded(ring[i]*(p/(p+q)) + curr[i]*(q/(p+q)));
     }
     KV_SYNC();
-    rms<512>(tmp, tmp+640, ptr<uint16_t>(t,NORM), eps);
-    auto* rope = ptr<float>(t,ROPE) + b*64;
-    KV_FOR(i, 128) {
-        auto* w = ptr<uint16_t>(t, WK) + i*512;
-        float sum = 0;
-        for (unsigned j=0; j<512; ++j) sum += bf16(w[j])*tmp[j];
-        tmp[512+i] = rounded(sum);
-    }
-    KV_SYNC();
-    rms<128>(tmp+512, tmp+640, ptr<uint16_t>(t,KNORM), eps);
-    KV_FOR(i, 512) tmp[1152+i] = i<448 ? tmp[i] : rotate(tmp[i],tmp[i^1],i,rope);
-    KV_FOR(i, 128) tmp[640+i] = i<64 ? tmp[512+i] : rotate(tmp[512+i],tmp[512+(i^1)],i,rope);
-    KV_SYNC();
-    unsigned id = physical(t,b,pages,ptr<unsigned>(t,LENGTH)[b]-1);
-    store_c2_mxfp4(tmp+1152, ptr<uint8_t>(t,LONG_KV)+addr(id,pitch));
-    store_index(tmp+640,ptr<uint8_t>(t,INDEX_K)+uint64_t(id/64)*ipitch,id%64);
+    publish_latent(t,b,pages,pitch,ipitch,eps,tmp);
 }
 
 KV_VF void prepare_index(Table t, unsigned b, KV_GM const float* projected,
@@ -285,10 +293,13 @@ KV_FN void read_row(Table t, unsigned b, unsigned pitch, int id, unsigned tap) {
 }
 
 KV_FN void select_impl(Table t, unsigned b, unsigned pages, unsigned pitch,
-                       unsigned stride, KV_UB uint32_t* key,bool diagnostic) {
+                       unsigned stride, KV_UB uint32_t* key,bool diagnostic,
+                       KV_GM const int* blocks=nullptr,unsigned valid=0) {
     auto* ids = key+1024;
     auto* logit = ptr<uint16_t>(t,LOGITS) + uint64_t(b)*stride;
     unsigned n = ptr<unsigned>(t,LENGTH)[b];
+    unsigned visible=n;
+    if (blocks) n=valid;
     KV_FOR(i,1) ptr<int>(t,USED)[b]=int(n<512 ? n : 512);
     KV_FOR(i,512) { key[i] = 0; ids[i] = ~0u; }
     KV_SYNC();
@@ -298,7 +309,7 @@ KV_FN void select_impl(Table t, unsigned b, unsigned pages, unsigned pitch,
         KV_FOR(i,512) {
             unsigned j = base+i;
             key[512+i] = j<n ? order_key(logit[j]) : 0;
-            ids[512+i] = j<n ? j : ~0u;
+            ids[512+i] = j<n ? (blocks ? unsigned(blocks[j/8])*8+j%8 : j) : ~0u;
         }
         KV_SYNC();
         for (unsigned w=2; w<=512; w*=2) {
@@ -320,7 +331,7 @@ KV_FN void select_impl(Table t, unsigned b, unsigned pages, unsigned pitch,
     }
     KV_FOR(i,512) {
         ptr<int>(t,IDS)[b*512+i] = int(ids[i]);
-        ptr<int>(t,MAPPED)[b*512+i] = ids[i]<n ? int(physical(t,b,pages,ids[i])) : -1;
+        ptr<int>(t,MAPPED)[b*512+i] = ids[i]<visible ? int(physical(t,b,pages,ids[i])) : -1;
     }
     if (diagnostic) read_row(t,b,pitch,n ? int(physical(t,b,pages,ids[0])) : -1,KV2);
 }
@@ -355,6 +366,9 @@ KV_VF void read_windows(Table t, unsigned b, unsigned wpitch) {
     }
 }
 #include "online.inc"
+#if defined(MEGA_BACKBONE) || defined(MEGA_KV_HOST)
+#include "backbone.inc"
+#endif
 } // namespace mega::v41::kv
 #undef KV_FN
 #undef KV_VF

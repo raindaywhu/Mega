@@ -211,7 +211,7 @@ int main() {
     subprocess.run([str(tmp_path / "abi")], check=True)
 
 
-def test_pair_host_abi(package, tmp_path):
+def pair_source(package, tmp_path, backbone=False):
     device.stage(package, tmp_path / "reuse", False)
     (tmp_path / "acl").mkdir()
     (tmp_path / "acl/acl_base_rt.h").write_text("using aclrtStream=void*;")
@@ -227,8 +227,20 @@ using float8_e4m3_t=uint8_t;
     code = common + HOST_SHIM + "\nnamespace mega::v41 {\n" + score + "}\n"
     code += '#include "target40/flash_bind.hpp"\n'
     c2 = (folder / "c2.hpp").read_text()
-    code += "namespace mega::v41 {\n" + c2[c2.index("struct C2Args") : c2.index("__aicore__")] + "}\n"
-    code += (ROOT / "tests/host/kv_abi.cpp").read_text()
+    code += (
+        "namespace mega::v41 {\n" + c2[c2.index("struct C2Args") : c2.index("template<unsigned N")] + "}\n"
+    )
+    shim = (ROOT / "tests/host/kv_abi.cpp").read_text()
+    if backbone:
+        shim = (
+            shim.replace("calls[20]", "calls[1024]")
+            .replace("[2]", "[40]")
+            .replace(
+                "s.table_stride==10 && s.page_bytes==4416 && s.logits.stride_outer==768",
+                "s.page_bytes==4352 && s.logits.stride_outer%512==0",
+            )
+        )
+    code += shim
     for entry, inc in (("kv", "index_score"), ("attention", "projections")):
         src = (folder / f"{entry}_entry.hpp").read_text()
         assert src.count("<<<") == 1
@@ -237,7 +249,7 @@ using float8_e4m3_t=uint8_t;
             .replace(f'#include "{inc}.hpp"', "")
             .replace("<<<32,0,stream>>>", "")
         )
-    code += (ROOT / "tests/host/chain_abi.cpp").read_text()
+    code += (ROOT / ("tests/host/backbone_abi.cpp" if backbone else "tests/host/chain_abi.cpp")).read_text()
     for entry in ("v7", "chain"):
         src = (folder / f"{entry}_entry.hpp").read_text()
         assert src.count("<<<") == 1
@@ -246,6 +258,21 @@ using float8_e4m3_t=uint8_t;
             .replace('#include "ep8_w4a4.hpp"', "")
             .replace("<<<32,0,stream>>>", "")
         )
+    if backbone:
+        code += (
+            (folder / "backbone_entry.hpp")
+            .read_text()
+            .replace('#include "sparse_stage.hpp"', "")
+            .replace('#include "engram_mx.hpp"', "")
+            .replace("<<<32,0,stream>>>", "")
+        )
+        code += (ROOT / "tests/host/backbone_replay.cpp").read_text()
+    return code
+
+
+def test_pair_host_abi(package, tmp_path):
+    folder = ROOT / "csrc/target40"
+    code = pair_source(package, tmp_path)
     code += r"""
 int main() {
     using namespace mega::v41;
@@ -416,3 +443,108 @@ extern "C" int walk(uint32_t *n,uint32_t *meta,int *owners){
         assert torch.equal(owners >= 0, torch.arange(1024) * 512 < n[:, None])
         count = owners[owners >= 0].bincount(minlength=32)
         assert count.max() - count.min() <= 1
+
+
+def test_backbone_host_abi(package, tmp_path):
+    folder = ROOT / "csrc/target40"
+    (tmp_path / "backbone.cpp").write_text(pair_source(package, tmp_path, True))
+    subprocess.run(
+        [
+            "g++",
+            "-std=c++20",
+            "-shared",
+            "-fPIC",
+            "-I.",
+            "-Ireuse/include",
+            "-Ireuse/flash/csrc",
+            f"-I{ROOT}/csrc",
+            f"-I{folder}",
+            "backbone.cpp",
+            str(ROOT / "tests/host/kv_pair.cpp"),
+            "-o",
+            "backbone.so",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from mega.check_backbone import replay_host; replay_host(r'"
+            + str(tmp_path / "backbone.so")
+            + "')",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def test_preflight_compiles_backbone_first_and_fails_closed(tmp_path, monkeypatch):
+    from rsi import remote
+
+    (tmp_path / "csrc").mkdir()
+    (tmp_path / "csrc/backbone40.asc").touch()
+    (tmp_path / "build").mkdir()
+    monkeypatch.setattr(remote, "inventory", lambda: {})
+    seen = []
+
+    def fake(args, cwd, timeout, limit):
+        seen.append(args[-1])
+        if "csrc/backbone40.asc" in args:
+            return 1, "invalid sparse specialization"
+        (cwd / args[-1]).write_bytes(b"diagnostic")
+        return 0, ""
+
+    monkeypatch.setattr(remote, "call", fake)
+    with contextlib.ExitStack() as stack:
+        r = remote.preflight({"device": 2}, tmp_path, tmp_path, stack)
+    assert seen == ["build/backbone40.so", "build/target40.so"]
+    assert r["status"] == "NPU_BUILD_FAIL" and r["detail"] == "csrc/backbone40.asc"
+    assert not r["backbone40"]["launched"] and not r["model_verified"]
+
+
+def test_ep8_lock_scope_and_faults(tmp_path, monkeypatch):
+    from rsi import remote
+
+    locks = []
+    monkeypatch.setattr(remote, "device_lock", lambda stack, i: locks.append(i) or i != 6)
+    assert remote.reserved_group({"device": 3}, None)
+    assert locks == [3]
+    locks.clear()
+    assert not remote.reserved_group({"device": 3, "reserved_ep8": True}, None)
+    assert locks == list(range(7))
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(remote, "call", timeout)
+    assert remote.backbone_smoke(tmp_path)["status"] == "NPU_TIMEOUT"
+
+
+def test_ep8_preflight_requires_complete_rank_receipt(tmp_path, monkeypatch):
+    from rsi import remote
+
+    (tmp_path / "csrc").mkdir()
+    (tmp_path / "build").mkdir()
+    for name in ("backbone40", "pod_ep8", "chain_ep8"):
+        (tmp_path / "csrc" / (name + ".asc")).touch()
+    locks = []
+    monkeypatch.setattr(remote, "device_lock", lambda stack, i: locks.append(i) or True)
+    monkeypatch.setattr(remote, "inventory", lambda: {})
+    monkeypatch.setattr(remote, "edge_check", lambda *a: pytest.fail("incomplete group must stop"))
+    monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
+    monkeypatch.setenv("PYTHONPATH", "")
+
+    def fake(args, cwd, timeout, limit=0):
+        if args[0].endswith("bisheng"):
+            (cwd / args[-1]).write_bytes(b"fixture")
+        else:
+            assert locks == list(range(8))
+            assert args[2] in ("torch.distributed.run", "rsi.backbone_receipt")
+        return 0, ""
+
+    monkeypatch.setattr(remote, "call", fake)
+    with contextlib.ExitStack() as stack:
+        r = remote.preflight({"device": 2, "reserved_ep8": True}, tmp_path, tmp_path, stack)
+    assert r["status"] == "DEV_FAIL" and not r["model_verified"]

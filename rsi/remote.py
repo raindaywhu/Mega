@@ -201,6 +201,68 @@ def pair_check(d, device, stage):
     return dict(status="EDGE_FAIL", detail=dict(stage=stage, error=log[-2000:]))
 
 
+def reserved_group(req, stack):
+    """Single-device jobs never reach torchrun. Hold every EP8 lock until process exit."""
+    if req.get("reserved_ep8") is not True:
+        return device_lock(stack, req["device"])
+    if req["device"] not in range(8):
+        raise ValueError("reserved EP8 requires logical device 0..7")
+    return all(device_lock(stack, i) for i in range(8))
+
+
+def backbone_smoke(d):
+    # The pinned checker, outside the mutable candidate, produces eight rank
+    # receipts. Its result has no authority over a model or service gate.
+    folder = d / "v8-smoke"
+    folder.mkdir()
+    args = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nnodes=1",
+        "--nproc-per-node=8",
+        "-m",
+        "mega.check_backbone",
+        "ep8",
+        str(folder),
+    ]
+    try:
+        rc, log = call(args, d, 1800, limit=12000)
+        if rc < 0 or any(
+            s in log.lower()
+            for s in (
+                "507011",
+                "aicore timeout",
+                "device task exception",
+                "hccl timeout",
+                "watchdog",
+                "timed out",
+                "sigsegv",
+                "sigkill",
+                "npu timeout",
+            )
+        ):
+            return dict(status="NPU_RUNTIME_ERROR", detail=log)
+        if rc:
+            return dict(status="DEV_FAIL", detail=log)
+        rc, tail = call([sys.executable, "-m", "rsi.backbone_receipt", "ep8", str(folder)], d, 60)
+        if rc:
+            return dict(status="DEV_FAIL", detail=tail)
+        summary = json.loads((folder / "summary.json").read_text())
+        if summary["status"] != "SYNTHETIC_PASS":
+            raise ValueError("invalid smoke verdict")
+        return dict(
+            status="SYNTHETIC_PASS",
+            summary=summary,
+            ranks=[json.loads((folder / f"rank{i}.json").read_text()) for i in range(8)],
+        )
+    except TimeoutError:
+        return dict(status="NPU_TIMEOUT", detail="backbone40 EP8")
+    except (ValueError, KeyError, OSError) as exc:
+        return dict(status="DEV_FAIL", detail=str(exc))
+
+
 def preflight(req, d, root, stack):
     reports = {}
     path = d / "build/reuse/manifest.json"
@@ -211,24 +273,43 @@ def preflight(req, d, root, stack):
     sources = [p.relative_to(d).as_posix() for p in probe_paths] + ["csrc/target40.asc"]
     if (d / "csrc/chain_ep8.asc").is_file():
         sources.extend(["csrc/pod_ep8.asc", "csrc/chain_ep8.asc"])
+    backbone = "csrc/backbone40.asc"
+    if (d / backbone).is_file():
+        sources.insert(0, backbone)
+        report["backbone40"] = dict(launched=False, requires="reserved EP8", source=backbone)
     for source in sources:
         dest = "build/" + Path(source).stem + ".so"
         args = build_args(root, source, dest, reuse=True)
         try:
-            rc, log = call(args, d, 240, limit=8000)
+            rc, log = call(args, d, 600 if source == backbone else 240, limit=8000)
         except TimeoutError:
             reports[source] = dict(status="BUILD_TIMEOUT", command=args)
             continue
         reports[source] = dict(status="COMPILED" if not rc else "NPU_BUILD_FAIL", command=args, log=log)
         if not rc:
             reports[source]["binary_sha256"] = hashlib.sha256((d / dest).read_bytes()).hexdigest()
+    if backbone in reports and reports[backbone]["status"] != "COMPILED":
+        return dict(status=reports[backbone]["status"], detail=backbone, **report)
     main = reports["csrc/target40.asc"]
     if main["status"] != "COMPILED":
         return dict(status=main["status"], **report)
-    if not device_lock(stack, req["device"]):
+    if req.get("reserved_ep8"):
+        pod = reports.get("csrc/pod_ep8.asc", {})
+        if backbone not in reports or pod.get("status") != "COMPILED":
+            return dict(
+                status=pod.get("status", "DEV_INCOMPLETE") if backbone in reports else "DEV_INCOMPLETE",
+                detail="need v8 and POD builds",
+                **report,
+            )
+    if not reserved_group(req, stack):
         return dict(status="DEVICE_BUSY", **report)
     os.environ["TASK_QUEUE_ENABLE"] = "0"
     os.environ["PYTHONPATH"] = str(d) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    if req.get("reserved_ep8") is True:
+        trial = backbone_smoke(d)
+        report["backbone40"] = trial
+        if trial["status"] != "SYNTHETIC_PASS":
+            return dict(status=trial["status"], detail=trial.get("detail"), **report)
     result = edge_check(d, req["device"])
     if result["status"] == "EDGE_PASS" and (d / "tests/target40/l2_l3_kv.py").is_file():
         report["cross_layer"] = {}
@@ -252,13 +333,26 @@ def develop(req, d, root, stack):
         return dict(status="DEV_INCOMPLETE", detail="missing csrc/target40.asc")
     (d / "build").mkdir(exist_ok=True)
     try:
-        args = build_args(root, "csrc/target40.asc", "build/target40.so", reuse="device_tree" in req)
-        rc, log = call(args, d, 240)
+        # Keep the diagnostic exports, but compile the entire deployable
+        # translation unit after every change, including at the first gate.
+        source = "csrc/backbone40.asc" if (d / "csrc/backbone40.asc").is_file() else "csrc/target40.asc"
+        args = build_args(root, source, "build/target40.so", reuse="device_tree" in req)
+        rc, log = call(args, d, 600 if source.endswith("backbone40.asc") else 240)
     except TimeoutError:
         return dict(status="BUILD_TIMEOUT")
     if rc:
         return dict(status="NPU_BUILD_FAIL", detail=log)
-    if not device_lock(stack, device):
+    if req.get("reserved_ep8") is True:
+        if source != "csrc/backbone40.asc" or "device_tree" not in req:
+            return dict(status="DEV_INCOMPLETE", detail="EP8 requires the v8 translation unit")
+        os.link(d / "build/target40.so", d / "build/backbone40.so")
+        try:
+            rc, log = call(build_args(root, "csrc/pod_ep8.asc", "build/pod_ep8.so", reuse=True), d, 240)
+        except TimeoutError:
+            return dict(status="BUILD_TIMEOUT")
+        if rc:
+            return dict(status="NPU_BUILD_FAIL", detail=log)
+    if not reserved_group(req, stack):
         return dict(status="DEVICE_BUSY")
     # The independent author supplies the inputs and reference, never the first verdict.
     (d / "_rsi_l2_l3.py").write_text(req["cross_layer"], encoding="utf-8")
@@ -266,6 +360,11 @@ def develop(req, d, root, stack):
     results = {}
     os.environ["TASK_QUEUE_ENABLE"] = "0"
     os.environ["PYTHONPATH"] = str(d) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    if req.get("reserved_ep8") is True:
+        trial = backbone_smoke(d)
+        if trial["status"] != "SYNTHETIC_PASS":
+            return trial
+        results["v8_smoke"] = trial
     if "device_tree" in req and "l2_l3_attn" in req["checks"]:
         edge = edge_check(d, device)
         if edge["status"] != "EDGE_PASS":
@@ -403,6 +502,7 @@ def execute(req):
                 "docs/DEVICE_REUSE.md",
                 "docs/POD_A4W4.md",
                 "docs/L23_DEVICE.md",
+                "docs/V8.md",
                 "docs/V7.md",
             )
             .decode()

@@ -106,6 +106,7 @@ def test_production_plan_and_reuse():
         "mega_attention_v7_lean": 96,
         "mega_attention_v7_online": 96,
         "mega_chain_ep8": 96,
+        "mega_backbone40": 96,
     }
     stages = plan["entries"]["mega_attention_pair"]
     stages[-1]["reads"]["sf"] = "flash2"

@@ -15,6 +15,7 @@ SOURCES = [
     PLAN,
     "mega/target40/ports.json",
     "csrc/target40.asc",
+    "csrc/backbone40.asc",
     "csrc/attention_device.hpp",
     "csrc/paged.hpp",
     "csrc/packed_layout.hpp",

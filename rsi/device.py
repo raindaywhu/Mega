@@ -585,12 +585,13 @@ def main():
     parser.add_argument("--host-check", action="store_true")
     parser.add_argument("--build", action="store_true", help="compile the target40 library with Bisheng")
     parser.add_argument("--build-pod", action="store_true", help="compile the standalone EP8 diagnostic")
+    parser.add_argument("--build-backbone", action="store_true", help="compile V4.1-Flash 40-layer EP8 entry")
     parser.add_argument("--build-chain", action="store_true", help="compile optional two-layer EP8 entry")
     parser.add_argument("--build-select", action="store_true", help="compile pinned DeepSelect control")
     args = parser.parse_args()
     pkg = package(upstream.read_bundle(args.upstream))
     stage(pkg, args.out, args.host_check)
-    if args.build or args.build_pod or args.build_chain or args.build_select:
+    if args.build_backbone or args.build or args.build_pod or args.build_chain or args.build_select:
         if __package__:
             from . import remote
         else:
@@ -599,6 +600,7 @@ def main():
         if not root or args.out.resolve() != upstream.HERE.parent / ROOT:
             parser.error("--build needs CANN and the default output path")
         for enabled, name in (
+            (args.build_backbone, "backbone40"),
             (args.build, "target40"),
             (args.build_pod, "pod_ep8"),
             (args.build_chain, "chain_ep8"),

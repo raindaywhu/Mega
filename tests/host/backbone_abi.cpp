@@ -1,0 +1,74 @@
+// Device math is checked separately. Replay the actual argument packer and
+// device loop with stage spies, including HC/Gate/POD parameter binding.
+#include "target40/chain_bind.hpp"
+constexpr int PIPE_ALL=0;
+void asc_sync_pipe(int) {}
+namespace mega::v41 {
+using Gate=deep_gemm::mega_gate::layout::KernelArgs<bfloat16_t>;
+using HC=deep_gemm::layout::mega_mhc::KernelArgs;
+uintptr_t* rows;
+unsigned width,rank,projections,exps,gates,online_count,first_count,reuses,engram,full_c1,refreshes;
+uintptr_t* row(int l) { return rows+l*width; }
+uintptr_t* expert(int l) { return row(l)+kv::backbone::EXTRA_COUNT+30; }
+void engram_mx_b64(kv::Table t,uintptr_t weight) {
+    assert((layer==1 || layer==14) && t[kv::backbone::PROJ_SF]!=0);
+    assert(weight==expert(layer)[40]);
+    ++engram;
+}
+template<unsigned N,unsigned K>
+void project_b64(const C2Args& a) {
+    auto t=row(layer);
+    assert(a.weight.stride_outer==K && a.projection.stride_outer==N);
+    if constexpr(N==25600) {
+        assert((layer==1 || layer==14) && K==6144);
+        assert(a.x.addr==t[kv::backbone::EMB] && a.weight.addr==expert(layer)[40]);
+        ++engram;
+    } else {
+        assert(a.x.addr==expert(layer)[33] && K==5120);
+        if (N==544) {assert(layer==20); ++full_c1;}
+        else {assert(N==32 && layer>=24 && layer%4==0); ++refreshes;}
+    }
+}
+template<bool First> void sparse_b64(const ScoreArgs& s,kv::Table t) {
+    assert(t[kv::INDEX_K]==row(20)[kv::INDEX_K] && t[kv::backbone::COMPACT]==row(20)[kv::backbone::COMPACT]);
+    assert(s.cache.addr==t[kv::INDEX_K]);
+    if (First) {assert(layer==24); ++first_count;}
+    else {assert(layer==28 || layer==32 || layer==36); ++reuses;}
+}
+void index_score_online(const ScoreArgs& s) {
+    assert(layer==2 || layer==8 || layer==14);
+    assert(s.cache.addr==row(layer)[kv::INDEX_K]);
+    ++online_count;
+}
+template<bool Row> void hc_b64(const HC& h) {
+    assert(!Row && projections==layer && exps==layer);
+    auto v=expert(layer);
+    bool inject=layer==1 || layer==14;
+    assert(h.gm_layer_input.addr==(layer && !inject ? expert(layer-1)[10] : v[39]));
+    assert(h.gm_residual.addr==(inject ? row(layer)[kv::backbone::MATERIAL] : layer ? expert(layer-1)[19] : v[35]));
+    assert(h.gm_post_mix.addr==(layer && !inject ? expert(layer-1)[21] : v[37]));
+    assert(h.gm_shifted_prev_mix.addr==(layer ? expert(layer-1)[20] : v[36]));
+    assert(h.gm_fn.addr==v[25] && h.norm_args.new_residual.addr==v[29]);
+    assert(h.norm_args.y_bf16.addr==v[33] && h.norm_args.y_fp8.addr==row(layer)[kv::backbone::EXTRA_COUNT]);
+    ++projections;
+}
+void hc_expert_b64(const PodHC& h) {
+    auto v=expert(exps);
+    assert(layer==exps+1 && h.gm_layer_input.addr==uintptr_t(w[exps].y));
+    assert(h.gm_residual.addr==v[29] && h.gm_shifted_prev_mix.addr==v[30]);
+    assert(h.norm_args.new_residual.addr==v[19] && h.gm_fn.addr==v[15]);
+}
+template<bool Bias> void gate_b64(const Gate& g) {
+    auto v=expert(gates);
+    assert(Bias && g.gm_a.addr==v[23] && g.gm_b.addr==v[12] && g.gate.ep_rank==rank);
+    ++gates;
+}
+template<bool Rms> void ep8_w4a4(bfloat16_t* out,int32_t* stats,const pod::layout::Weights& wt,
+    unsigned valid,float clamp,const pod::layout::SymBuffer& sym,bfloat16_t*,float) {
+    auto v=expert(exps);
+    assert(gates==exps+1 && !Rms && valid==64 && sym.rank_idx==rank && sym.base==int64_t(v[0]) && clamp==10.f);
+    assert(uintptr_t(out)==v[10] && uintptr_t(stats)==v[11]);
+    assert(uintptr_t(wt.l1.data)==v[2] && uintptr_t(wt.shared_l2.sf)==v[9]);
+    ++exps;
+}
+}

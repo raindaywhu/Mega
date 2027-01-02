@@ -19,9 +19,13 @@ import uuid
 import zlib
 from pathlib import Path, PurePosixPath
 
-import campaign
-import device as stages
-import upstream
+if __package__:
+    from . import campaign, upstream
+    from . import device as stages
+else:
+    import campaign
+    import device as stages
+    import upstream
 
 HERE = Path(__file__).resolve().parent
 PASS = {
@@ -117,6 +121,9 @@ def remote(a, mission, mode, device, **kwargs):
     req = dict(repo=a.repo, base=mission["base"], mode=mode, trial_id=token, device=device, **kwargs)
     if mode in ("develop", "custom", "preflight") and getattr(a, "device_tree", None):
         req["device_tree"] = a.device_tree
+    if mode in ("develop", "preflight") and getattr(a, "reserved_ep8", False):
+        req["reserved_ep8"] = True
+        kwargs["timeout"] = kwargs.get("timeout", 300) + 2160
     raw = base64.b64encode(zlib.compress(json.dumps(req).encode())).decode()
     script = "set -e\n"
     if a.env:
@@ -346,7 +353,7 @@ def evaluate(a, m, gate, files, seed, parent):
             sha=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
             checks=campaign.regression_names(m, gate),
             fresh_seed=(seed + 1 + secrets.randbelow(2**30 - 1)) % (2**30),
-            timeout=790 + 150 * len(campaign.regression_names(m, gate)),
+            timeout=1150 + 150 * len(campaign.regression_names(m, gate)),
             layer_checks={g["name"]: g["layers"] for g in m["gates"] if "layers" in g},
             cross_layer=(HERE / "l2_l3.py").read_text(encoding="utf-8"),
             numerics=(HERE / "numerics.py").read_text(encoding="utf-8"),
@@ -486,7 +493,7 @@ def run(a, m):
     a.device_tree = stages.package(bank) if bank and m.get("device_reuse") else None
     sig = digest(
         enc(
-            [m, a.repo, a.ssh, a.local, a.env, digest(enc(references))]
+            [m, a.repo, a.ssh, a.local, a.env, getattr(a, "reserved_ep8", False), digest(enc(references))]
             + [
                 (HERE / n).read_text(encoding="utf-8")
                 for n in (
@@ -519,6 +526,7 @@ def run(a, m):
     else:
         s = dict(
             identity=sig,
+            reserved_ep8=getattr(a, "reserved_ep8", False),
             round=0,
             stale=0,
             policy=[],
@@ -553,6 +561,7 @@ def run(a, m):
                     "depth",
                     "k",
                     "device",
+                    "reserved_ep8",
                     "feedback",
                     "stale",
                     "pending",
@@ -630,7 +639,7 @@ def run(a, m):
                     s["pending"] = {"gate": "preflight", "sha": s["device_sha"], "round": s["round"]}
                     save("BUILDING_DEVICE_STAGES")
                     report = remote(
-                        a, m, "preflight", a.device, timeout=240 * (len(stages.PROBES) + 3) + 840
+                        a, m, "preflight", a.device, timeout=240 * (len(stages.PROBES) + 3) + 1440
                     )
                     write(path, report)
                     s["pending"] = None
@@ -684,7 +693,7 @@ def run(a, m):
                 ctx += (
                     "\n先读 device-preflight.json。首轮状态 "
                     + s["preflight"]
-                    + "。先修本关合编错误，再做数值。读 docs/V7.md 和 docs/L23_DEVICE.md。预检不晋级，保留 v6 和 v7。单卡仅编译八卡候选，禁止单卡进入 EP。独立测试加强输入与负控。"
+                    + "。先修 csrc/backbone40.asc 整体合编和重入问题，再用本关定位数值差异。读 docs/V8.md、docs/V7.md 和 docs/L23_DEVICE.md。预检不晋级，保留 v6 和 v7。单卡仅编译八卡候选，禁止单卡进入 EP。独立测试加强输入与负控。"
                 )
             save("PLANNING")
             index = base.get("upstream/INDEX.md", "")
@@ -923,13 +932,18 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run-l23-v7")
+    parser.add_argument("--state", type=Path, default=HERE / "run-backbone-v8")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
     parser.add_argument(
         "--upstream", type=Path, default=upstream.DEFAULT, help="verified upstream.py sync cache"
     )
     parser.add_argument("--references", type=Path, help="curated local reference sources for Claude")
     parser.add_argument("--device", type=int, default=-1)
+    parser.add_argument(
+        "--reserved-ep8",
+        action="store_true",
+        help="run synthetic 40-layer checks only on assigned exclusive local ranks 0..7",
+    )
     parser.add_argument("--local", action="store_true", help="Linux host-only development, no SSH")
     parser.add_argument("--claude", default="claude")
     parser.add_argument("--model", default="")
@@ -952,6 +966,8 @@ def main():
             parser.error("unknown state directory")
         (a.state / "STOP").touch()
         return
+    if a.reserved_ep8 and (a.local or a.device not in range(8)):
+        parser.error("--reserved-ep8 requires an SSH allocation and --device in 0..7")
     if a.local and (a.device != -1 or a.ssh):
         parser.error("local is for host-only mode")
     if not a.local and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9.@_-]*", a.ssh):
