@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#ifndef MEGA_V12_LEAD
+#define MEGA_V12_LEAD 0
+#endif
 using std::min;
 using bfloat16_t=uint16_t;
 using U=unsigned;
@@ -28,10 +31,11 @@ template<int a,int b,int count=1> void wait(U base,U slot=0){
     for(U i=0;i<count;i++){auto& e=events[a][b][base+slot+i]; assert(e); e=false;}
 }
 template<int,int,int> void set_intra_blocks(U){}
-U streams[2], loads[16][2][2], scales[16][2][2], issued, ready, dma, mx, outsf;
+constexpr U window=MEGA_V12_LEAD ? MEGA_V12_LEAD : 1;
+U resident[2][4], activated[16][64], streams[2], loads[16][2][2], scales[16][2][2], issued, ready, dma, mx, outsf;
 void wait_intra_block(int p,U lane,U stage){
     assert(p==PIPE_MTE1 && lane<2 && stage==streams[lane]%4 && !credits[lane][stage]);
-    credits[lane][stage]=true; ++streams[lane];
+    resident[lane][stage]=streams[lane]; credits[lane][stage]=true; ++streams[lane];
 }
 void set_intra_block(int p,U lane,U stage){
     if(p==PIPE_FIX){assert(stage==kWvEpilogueSlot && free_ep[lane] && !done[lane]); done[lane]=true; return;}
@@ -45,8 +49,8 @@ constexpr unsigned Scale=104;
 void await(U*,U first,U count,U step,U epoch) {
     assert(first==Scale+ready/16 && epoch==17 && step==1);
     if(ready) {
-        assert(ready==32 && dma==8192 && mx==512);
-        assert(issued==(MEGA_V11_WV==1 ? 4u : 0u));
+        assert(ready==32 && dma==8192*window && mx==512);
+        assert(issued==(MEGA_V11_WV==1 ? 4u*window : 0u));
     }
     ready+=count*16;
 }
@@ -78,9 +82,12 @@ constexpr GM gm_a_wv{0},gm_sfa_wv{1},gm_sfb_wv{2},gm_sfb_o{3},gm_b_wv{4};
 struct Tag{U m,k;bool operator==(const Tag&)const=default;};
 Tag la[4][64],sa[2][64],sb[2],a[2],b[4];
 void copy_gm_to_l1(Tile t,GM g,U m,U k,U){
-    assert(!g.kind && t.m==64 && g.m+m<=ready && k==256 && g.k==dma/64/256*256);
+    assert(!g.kind && t.m==64 && g.m+m<=ready && k==256 && g.k%256==0 && g.k<4096);
     assert(t.addr%16384==g.m*32 && t.addr/16384==g.k/256%4);
-    for(U j=0;j<m;j++) la[t.addr/16384][g.m+j]={g.m+j,g.k};
+    for(U j=0;j<m;j++) {
+        assert(!activated[g.k/256][g.m+j]++);
+        la[t.addr/16384][g.m+j]={g.m+j,g.k};
+    }
     dma+=m*k;
 }
 void copy_gm_to_l1_mx(Tile t,GM g,U m,U k,U){
@@ -101,15 +108,15 @@ void copy_l1_to_l0a_mx(Tile dst,Tile src,U m,U s,U k){
     assert(tag.m==m && k==128 && a[dst.addr/8192]==(Tag{m,(tag.k+s)*64}));
 }
 void copy_l1_to_l0b(Tile dst,Tile src,U n,U k){
-    U j=n/128, kb=streams[j]-1;
+    U j=n/128, kb=resident[j][src.addr/65536];
     assert(credits[j][kb%4] && src.addr/65536==kb%4 && dst.addr<65536);
-    assert(!loads[kb][j][k/128]++);
+    assert(++loads[kb][j][k/128]<=1u+(kb<MEGA_V12_LEAD));
     b[dst.addr/16384]={n,kb*256+k};
 }
 void copy_l1_to_l0b_mx(Tile dst,Tile src,U n,U s,U k){
     auto t=b[dst.addr/16384];
     assert(t.m==n && t.k==(sb[src.addr/8192].k+s)*64 && k==128);
-    assert(!scales[t.k/256][n/128][(t.k%256)/128]++);
+    assert(++scales[t.k/256][n/128][(t.k%256)/128]<=1u+(t.k/256<MEGA_V12_LEAD));
 }
 // Signed integer operands and distinct power-of-two scales make every dot
 // exact. Compare every output to an independent dense reference.
@@ -143,7 +150,9 @@ int main(){
     for(U n=0;n<2;n++){
         assert(done[n] && streams[n]==16);
         for(bool e:credits[n])assert(!e);
-        for(U j=0;j<16;j++)for(U k=0;k<2;k++)assert(loads[j][n][k]==1 && scales[j][n][k]==1);
+        for(U j=0;j<16;j++)for(U k=0;k<2;k++){
+            assert(loads[j][n][k]==1u+(j<MEGA_V12_LEAD) && scales[j][n][k]==loads[j][n][k]);
+        }
     }
     for(auto& d:events)for(auto& pipe:d)for(bool e:pipe)assert(!e);
     for(U r=0;r<64;r++)for(U col=0;col<256;col++){
@@ -151,5 +160,5 @@ int main(){
         for(U k=0;k<4096;k++)ref+=x(r,k)*w(col,k);
         assert(written[r][col] && out[r][col]==ref);
     }
-    printf("Wv: %u MADs, 64 unique B+MX loads, 16384 exact outputs\n",issued);
+    printf("Wv: %u MADs, 64 unique B+MX tiles, %u local loads, 16384 exact outputs\n",issued,64+4*MEGA_V12_LEAD);
 }

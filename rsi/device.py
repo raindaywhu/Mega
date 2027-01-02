@@ -158,7 +158,7 @@ def flash_tiles(src):
         """#include "config.h"
 #ifdef MEGA_BACKBONE
 #include <utils/debug/asc_assert.h>
-#include "target40/v11.hpp"
+#include "target40/v12.hpp"
 #endif""",
     )
     marker = "sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params"
@@ -473,6 +473,108 @@ def wv_internal(src):
     )
 
 
+def qa_stripes(src):
+    """Replace the final Q-A fence with four stripes per native K slice."""
+    marker = "        wait_intra_block(PIPE_FIX, 0, kQReadyEvent);"
+    start = src.index(marker)
+    end = src.index("        uint32_t l1_stage_idx = 0, sf_stage_idx = 0;", start)
+    old = src[start:end]
+    if old.count("asc_sync_inter_arrive(PIPE_FIX, 2)") != 1:
+        raise ValueError("Q-A completion drift")
+    src = once(
+        src,
+        old,
+        """#if MEGA_V12_QA
+        if (!mega_slots)
+#endif
+        {
+"""
+        + old
+        + "        }\n",
+    )
+    start = src.index(
+        "                    if (first_n)\n                        copy_gm_to_l1<true>(l1a[k_block_idx]"
+    )
+    end = src.index("                    if (MAD_N == BLOCK_N or tile_n < BLOCK_N)", start)
+    old = src[start:end]
+    if old.count("copy_gm_to_l1_mx(") != 3 or old.count("notify<PIPE_MTE2, PIPE_MTE1>") != 3:
+        raise ValueError("Q-A load drift")
+    src = once(
+        src,
+        old,
+        """#if MEGA_V12_QA
+                    if (mega_slots && first_n && k_block_idx<2) {
+#include "target40/v12_qa.inc"
+                    } else
+#endif
+                    {
+"""
+        + old
+        + "                    }\n",
+    )
+    marker = "            const uint32_t num_rows_per_core = ceil_div(kSingleMBlock ? shape_m : BLOCK_M, kNumAICores);"
+    src = once(
+        src,
+        marker,
+        """            const uint32_t num_rows_per_core =
+#if MEGA_V12_QA == 2
+                (mega_slots && kIsQ) ? 16u :
+#endif
+                ceil_div(kSingleMBlock ? shape_m : BLOCK_M, kNumAICores);""",
+    )
+    for idx, args in enumerate(("0, BLOCK_K", "BLOCK_K, kQLoraDim - BLOCK_K")):
+        marker = f"                    store_q_slice({args});"
+        src = once(
+            src,
+            marker,
+            marker
+            + f"""
+#if MEGA_V12_QA
+                    if (mega_slots) ::mega::v41::v12::qa_publish(mega_slots,core_idx,{idx},mega_epoch);
+#endif""",
+        )
+    return src
+
+
+def wo_ranges(src):
+    """Step 0 is forwarded. Only import K ranges at their first use."""
+    marker = "            wait_mid_stage.template operator()<PIPE_MTE2>(kMidStoredSlot, half_idx);"
+    src = once(
+        src,
+        marker,
+        """#if MEGA_V12_WO
+            if (mega_slots) {
+                static_assert(BLOCK_M==64 && kSingleMBlock && kNumOKBlocks==32 && !kSplitMidM);
+                // Both local credits precede the publication of a complete K256.
+                if (half_idx) return;
+                wait_mid_stage.template operator()<PIPE_MTE2>(kMidStoredSlot,0);
+                wait_mid_stage.template operator()<PIPE_MTE2>(kMidStoredSlot,1);
+#if MEGA_V12_WO == 1
+                asc_sync_inter_arrive(PIPE_MTE2,0);
+                asc_sync_inter_wait(PIPE_MTE2,0);
+#else
+                ::mega::v41::v12::mid_publish(mega_slots,core_idx,mega_epoch);
+                ::mega::v41::v12::mid_extend(mega_slots,core_idx,1,mega_epoch);
+#endif
+                return;
+            }
+#endif
+"""
+        + marker,
+    )
+    marker = "                    load_o_a(l1_stage_idx, k_block_idx, 0, BLOCK_K);"
+    return once(
+        src,
+        marker,
+        """#if MEGA_V12_WO == 2
+                    if (mega_slots && !(step_idx & (step_idx-1)))
+                        ::mega::v41::v12::mid_extend(mega_slots,core_idx,step_idx,mega_epoch);
+#endif
+"""
+        + marker,
+    )
+
+
 def dg_stage(src, name, arg, repo="deepgemm"):
     # Keep upstream internal returns inside the new device function. Never
     # substitute these statements directly into the layer loop.
@@ -528,9 +630,9 @@ def dg_stage(src, name, arg, repo="deepgemm"):
                     }""",
         )
     if name == "v41f_qkv_lora_kernel":
-        src = qkv_internal(qkv_tiles(src))
+        src = qa_stripes(qkv_internal(qkv_tiles(src)))
     if name == "v41f_wv_o_proj_kernel":
-        src = wv_internal(wo_tiles(src))
+        src = wo_ranges(wv_internal(wo_tiles(src)))
         # Separate both the host argument type and device constants/helpers.
         src = src.replace("deep_gemm::experimental", "deep_gemm::mega_wo")
     if any(key in src for key in ("__global__", "get_replicated_args<", "asc_init();", "<<<")):
@@ -1128,6 +1230,9 @@ def main():
                 command = remote.build_args(Path(root), source, tmp, reuse=True)
                 if name == "backbone40":
                     for var, default, values in (
+                        ("MEGA_V12_WO", "2", ("0", "1", "2")),
+                        ("MEGA_V12_QA", "1", ("0", "1", "2")),
+                        ("MEGA_V12_LEAD", "4", ("0", "2", "4")),
                         ("MEGA_V11_HC", "1", ("0", "1", "2")),
                         ("MEGA_V11_QKV", "1", ("0", "1", "2")),
                         ("MEGA_V11_WV", "1", ("0", "1", "2")),

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from rsi.backbone_receipt import validate
-from rsi.mpmd import V10_PROFILES, V11_PROFILES
+from rsi.mpmd import V10_PROFILES, V11_PROFILES, V12_PROFILES
 
 
 def quantiles(xs):
@@ -16,10 +16,15 @@ def quantiles(xs):
 
 
 def compare(folder, profile, control=None):
+    v12 = profile.startswith("v12-")
+    if v12 and (not control or not control.startswith("v12-")):
+        raise ValueError("need two v12 profiles")
     v11 = control is not None
     if not v11:
         control = "v9"
     choices = V11_PROFILES if v11 else V10_PROFILES
+    if v12:
+        choices = {"v12-" + k: v for k, v in V12_PROFILES.items()}
     runs = [Path(p).resolve() for p in (folder / "runs").read_text().splitlines()]
     if (
         profile == control
@@ -41,7 +46,11 @@ def compare(folder, profile, control=None):
         xs = summary["slowest_step_us"]
         if not xs or saved != summary or summary["status"] != "SYNTHETIC_PASS":
             raise ValueError("missing samples or stale summary")
-        outer, switches = V11_PROFILES[label] if v11 else (label, (0, 0, 0))
+        base, edges = choices[label] if v12 else (label, (0, 0, 0))
+        wanted = dict(zip(("wo", "qa", "lead"), edges, strict=True))
+        if (v12 or summary["pipeline"] is not None) and summary["pipeline"] != wanted:
+            raise ValueError("unexpected v12 binary or leg order")
+        outer, switches = V11_PROFILES[base] if v11 else (base, (0, 0, 0))
         expected = dict(zip(("hc", "qkv", "wv"), switches, strict=True))
         if (v11 or summary["inner"] is not None) and summary["inner"] != expected:
             raise ValueError("unexpected v11 binary or leg order")

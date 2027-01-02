@@ -19,7 +19,7 @@ def _name(value):
 def backbone_grid(spec, ahead=True):
     """Expand the fixed stage ownership. The external POD epoch protocol needs separate EP8 evidence."""
     expected = dict(
-        program="decode40_v11",
+        program="decode40_v12",
         c2=[2, 8, 14],
         c1=20,
         refresh=[24, 28, 32, 36],
@@ -247,6 +247,70 @@ def v11_counts(stages, profile):
     return report
 
 
+# Reuse a complete v11 policy; these switches change only the three inner
+# edges. The runner imports the same table as the binary receipt checker.
+V12_PROFILES = {
+    "base": ("balanced", (0, 0, 0)),
+    "merged": ("balanced", (1, 0, 0)),
+    "range": ("balanced", (2, 0, 0)),
+    "stripe": ("balanced", (0, 1, 0)),
+    "compact": ("balanced", (0, 2, 0)),
+    "lead2": ("balanced", (0, 0, 2)),
+    "lead4": ("balanced", (0, 0, 4)),
+    "both": ("balanced", (2, 1, 0)),
+    "pipe": ("balanced", (2, 1, 4)),
+    "wide": ("balanced", (2, 2, 4)),
+    "m64": ("merged", (0, 0, 0)),
+    "direct": ("merged", (2, 1, 0)),
+    "fine0": ("fine", (0, 0, 0)),
+    "fine": ("fine", (2, 1, 4)),
+}
+
+
+def v12_counts(stages, profile):
+    base, (wo, qa, lead) = V12_PROFILES[profile]
+    report = v11_counts(stages, base)
+    layers, teams = 40, 32
+    if report["wo_mid"] != layers * 2 or report["wv_weight_passes"] != 1:
+        raise ValueError("v12 needs the single-pass B64 schedule")
+    if lead and V11_PROFILES[base][1][2] != 1:
+        raise ValueError("need the M32x2 inner loop")
+    # Prove exactly the ready interval for every cyclic start, including
+    # wrap-around. No receiver may deduce that a later K tile is ready.
+    spans = (1, 2, 4, 8, 16)
+    owners = [{i} for i in range(teams)]
+    for d in spans:
+        assert all(len(s) == d for s in owners)
+        owners = [s | owners[(c + d) % teams] for c, s in enumerate(owners)]
+        for c, s in enumerate(owners):
+            assert s == {(c + x) % teams for x in range(2 * d)}
+    report["wo_mid"] -= wo * layers
+    report["affected_collectives"] -= wo * layers
+    if qa:
+        report["internal"]["qkv_internal"] -= layers
+    report["identified_collectives"] = report["affected_collectives"] + sum(report["internal"].values())
+    # GM polling: only successful loads. Includes the 7 peers, excluding
+    # the stripe leader's own store. In compact mode four M16 writers suffice.
+    mid = layers * teams * len(spans) if wo == 2 else 0
+    q_reads = layers * 2 * (4 * teams + (28 if qa == 1 else 0)) if qa else 0
+    q_writes = layers * 2 * (4 + (32 if qa == 1 else 0)) if qa else 0
+    report.update(
+        wo_prefix_steps=list(spans) if wo == 2 else [],
+        wo_min_ticket_reads=mid,
+        wo_ticket_writes=mid,
+        qa_min_ticket_reads=q_reads,
+        qa_ticket_writes=q_writes,
+        qa_first_k_mads=4 if qa else 0,
+        v12_added_min_reads=mid + q_reads,
+        v12_added_writes=mid + q_writes,
+        wv_pre_tail_mad=4 * lead if lead else report["wv_pre_tail_mad"],
+        wv_l1_b_loads_per_core=64 + 4 * lead,
+        extra_wv_l1_b_bytes=layers * teams * lead * 256 * 256,
+        extra_wv_l1_mx_bytes=layers * teams * lead * 256 * 4 * 2,
+    )
+    return report
+
+
 def v9_visibility(stages, scopes, tile_n=64, profile="v9"):
     """Causal reachability at stage boundaries, with explicit producer sets.
 
@@ -374,18 +438,27 @@ def v9_visibility(stages, scopes, tile_n=64, profile="v9"):
     return tickets
 
 
-def verify_backbone(spec, profile="v11-balanced"):
+def verify_backbone(spec, profile="v12-pipe"):
 
     stages = backbone_grid(spec)
     # First check conservative storage generations and physical ownership.
     report = verify(expand_grid(stages))
     # Then independently require causal visibility with the actual scopes.
     variant = profile.removeprefix("v11-") if profile.startswith("v11-") else None
+    v12 = profile.removeprefix("v12-") if profile.startswith("v12-") else None
+    if v12:
+        variant = V12_PROFILES[v12][0]
     outer = V11_PROFILES[variant][0] if variant else profile
     scopes = v10_scopes(stages, outer)
     report.update(
         profile=profile,
-        **(v11_counts(stages, variant) if variant else v10_counts(scopes, outer)),
+        **(
+            v12_counts(stages, v12)
+            if v12
+            else v11_counts(stages, variant)
+            if variant
+            else v10_counts(scopes, outer)
+        ),
         gate_reads={n: v9_visibility(stages, scopes, n, outer) for n in (64, 128)},
     )
     return report

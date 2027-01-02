@@ -294,6 +294,12 @@ def run(mode, folder):
         capture=data is not None,
         paired=policy == "paired",
     )
+    policy12 = model.lib.mega_v12_policy()
+    pipeline = dict(wo=policy12 // 100, qa=policy12 // 10 % 10, lead=policy12 % 10)
+    for k, v in pipeline.items():
+        key = "MEGA_V12_" + k.upper()
+        if key in os.environ and os.environ[key] != str(v):
+            raise ValueError(f"{key} does not match compiled v12 policy")
     policy11 = model.lib.mega_v11_policy()
     inner = dict(hc=policy11 // 100, qkv=policy11 // 10 % 10, wv=policy11 % 10)
     for k, v in inner.items():
@@ -440,6 +446,7 @@ def run(mode, folder):
             schedule=schedule,
             tiles=tiles,
             inner=inner,
+            pipeline=pipeline,
             event_us=measured,
             engram_rows={str(k): dict(hits=w.hits, fetched=w.fetched) for k, w in model.windows.items()},
             roots=nroots,

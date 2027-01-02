@@ -43,11 +43,34 @@ def validate(mode, records, binary):
         )
     ):
         raise ValueError("invalid v11 policy")
+    pipeline = first.get("pipeline")
+    if pipeline is not None and (
+        not isinstance(pipeline, dict)
+        or set(pipeline) != {"wo", "qa", "lead"}
+        or any(
+            type(v) is not int or v not in ((0, 2, 4) if k == "lead" else (0, 1, 2))
+            for k, v in pipeline.items()
+        )
+        or (
+            any(pipeline.values())
+            and (
+                not inner
+                or tiles != dict(q=1, w=64, hc=1)
+                or not schedule
+                or schedule["sync"] != 3
+                or (pipeline["lead"] and inner["wv"] != 1)
+                or (pipeline["qa"] and inner["qkv"] == 0)
+            )
+        )
+    ):
+        raise ValueError("invalid v12 policy")
     samples = first.get("event_us", [])
     if not isinstance(samples, list) or (samples and (not smoke or tiles is None or len(samples) > 99)):
         raise ValueError("invalid timing evidence")
     routes_checked = cache_rows_checked = False
     for rank, r in enumerate(records):
+        if r.get("pipeline") != pipeline:
+            raise ValueError("mixed v12 policies")
         if r.get("inner") != inner:
             raise ValueError("mixed v11 policies")
         if r.get("tiles") != tiles:
@@ -121,6 +144,7 @@ def validate(mode, records, binary):
         schedule=schedule,
         tiles=tiles,
         inner=inner,
+        pipeline=pipeline,
         slowest_step_us=[max(r["event_us"][i] for r in records) for i in range(len(samples))],
         provenance=first["provenance"],
         routes_checked=routes_checked,

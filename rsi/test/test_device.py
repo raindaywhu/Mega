@@ -249,7 +249,7 @@ using float8_e4m3_t=uint8_t;
     )
     shim = (ROOT / "tests/host/kv_abi.cpp").read_text()
     if backbone:
-        code += '#define MEGA_BACKBONE 1\n#include "target40/v11_config.hpp"\n'
+        code += '#define MEGA_BACKBONE 1\n#include "target40/v12_config.hpp"\n'
         shim = (
             shim.replace("calls[20]", "calls[1024]")
             .replace("const QKV& a)", "const QKV& a,uint32_t* slots=nullptr,unsigned epoch=0)")
@@ -489,6 +489,9 @@ extern "C" int walk(uint32_t *n,uint32_t *meta,int *owners){
         (3, 1, 1, 1, 64, 1, 1, 1, 1),
         (3, 1, 1, 1, 64, 1, 2, 2, 1),
         (3, 1, 1, 1, 64, 1, 0, 0, 2),
+        (3, 1, 1, 1, 64, 1, 1, 1, 1, 2, 1, 4),
+        (3, 1, 1, 1, 64, 1, 2, 2, 1, 2, 2, 2),
+        (3, 1, 1, 1, 64, 1, 1, 1, 0, 1, 0, 0),
     ],
 )
 def test_backbone_host_abi(package, tmp_path, policy):
@@ -505,6 +508,9 @@ def test_backbone_host_abi(package, tmp_path, policy):
             "-Ireuse/flash/csrc",
             f"-I{ROOT}/csrc",
             f"-I{folder}",
+            f"-DMEGA_V12_WO={policy[9] if len(policy) > 9 else 0}",
+            f"-DMEGA_V12_QA={policy[10] if len(policy) > 9 else 0}",
+            f"-DMEGA_V12_LEAD={policy[11] if len(policy) > 9 else 0}",
             f"-DMEGA_V11_HC={policy[6] if len(policy) > 6 else 0}",
             f"-DMEGA_V11_QKV={policy[7] if len(policy) > 6 else 0}",
             f"-DMEGA_V11_WV={policy[8] if len(policy) > 6 else 0}",
@@ -558,6 +564,7 @@ def test_backbone_host_abi(package, tmp_path, policy):
 from mega.check_backbone import replay_host
 path = {str(tmp_path / "backbone.so")!r}
 lib = ctypes.CDLL(path)
+assert lib.mega_v12_policy() == {policy[9] * 100 + policy[10] * 10 + policy[11] if len(policy) > 9 else 0}
 assert lib.mega_v11_policy() == {policy[6] * 100 + policy[7] * 10 + policy[8] if len(policy) > 6 else 0}
 assert lib.mega_v10_policy() == {q * 1000 + w * 10 + hc}
 assert lib.mega_v9_policy() == {policy[0] * 100 + policy[2] * 10 + policy[1]}
@@ -765,7 +772,7 @@ def test_v11_wv_inner_loop(package, tmp_path):
     (tmp_path / "loop.inc").write_text(wo[start:end])
     assert wo.count('#include "target40/v11_wv.inc"') == 1
     assert "const uint32_t num_total_o_steps = num_m_tiles * kNumOKBlocks;" in wo
-    for mode in (0, 1, 2):
+    for mode, lead in ((0, 0), (1, 0), (2, 0), (1, 2), (1, 4)):
         subprocess.run(
             [
                 "g++",
@@ -773,6 +780,7 @@ def test_v11_wv_inner_loop(package, tmp_path):
                 "-O2",
                 "-I.",
                 f"-I{ROOT}/csrc",
+                f"-DMEGA_V12_LEAD={lead}",
                 "-DMEGA_V10_W=64",
                 f"-DMEGA_V11_WV={mode}",
                 str(ROOT / "tests/host/v11_wv.cpp"),
@@ -837,3 +845,49 @@ def test_v11_hc_qkv_reuse(package, tmp_path):
             check=True,
         )
         subprocess.run(["./sync"], cwd=tmp_path, check=True, timeout=60)
+
+
+@pytest.mark.parametrize("wo_mode,qa_mode", [(1, 1), (2, 1), (2, 2)])
+def test_v12_delayed_tiles(package, tmp_path, wo_mode, qa_mode):
+    device.stage(package, tmp_path / "reuse", False)
+    base = tmp_path / "reuse/include/deep_gemm/experimental"
+    wo = (base / "v41f_wv_o_proj.hpp").read_text()
+    qa = (base / "v41f_qkv_lora.hpp").read_text()
+    start = wo.index("        const auto sync_mid_stored =")
+    end = wo.index("        };", start) + len("        };")
+    (tmp_path / "mid.inc").write_text(wo[start:end].replace("__aicore__", ""))
+    start = wo.index("#if MEGA_V12_WO == 2", end)
+    end = wo.index("                    load_o_a(l1_stage_idx, k_block_idx, 0, BLOCK_K);", start)
+    (tmp_path / "expand.inc").write_text(wo[start:end])
+    assert wo.index("sync_mid_stored(0);", wo.index("// Prefetch the first half")) < wo.index(
+        "load_o_a(1, (core_idx + 1)"
+    )
+    assert wo.index("sync_mid_stored(1);") < wo.index("load_o_a(1, k_block_idx, 1")
+    assert (
+        qa.index("store_q_slice(0, BLOCK_K);")
+        < qa.index("qa_publish(mega_slots,core_idx,0")
+        < qa.index("vf_transform<true, BLOCK_K>")
+        < qa.index("store_q_slice(BLOCK_K, kQLoraDim - BLOCK_K);")
+        < qa.index("qa_publish(mega_slots,core_idx,1")
+    )
+    assert qa.count('#include "target40/v12_qa.inc"') == 1
+    assert "if (mega_slots && first_n && k_block_idx<2)" in qa
+    assert "(mega_slots && kIsQ) ? 16u" in qa
+    subprocess.run(
+        [
+            "g++",
+            "-std=c++20",
+            "-O2",
+            "-pthread",
+            "-I.",
+            f"-I{ROOT}/csrc",
+            f"-DMEGA_V12_WO={wo_mode}",
+            f"-DMEGA_V12_QA={qa_mode}",
+            str(ROOT / "tests/host/v12_sync.cpp"),
+            "-o",
+            "sync",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["./sync"], cwd=tmp_path, check=True, timeout=60)
