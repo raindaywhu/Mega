@@ -76,3 +76,24 @@ CPU 需要 PyTorch、pytest 和支持 C++20 的 g++。不安装上游算子包�
 2. 验证 [POD W4A4](POD_A4W4.md) 的原始 32 组角色和 EP8 回收协议。沿同一设备入口接 mHC、BF16 Gate、FP8 共享及 MXFP4 路由专家、通信和残差，关闭 L3 输入注入，逐行验证 hc2 → in3。保留 L3 重算自身 Q 和窗口。
 3. 按[任务表](../rsi/mission.json)扩展特殊层和 L0–39。每次加入新设备函数都检查编译资源、事件余量、静态计划和全前缀回归。逐 rank 核对单启动，不能用控制流或多次回放替代。
 4. 实测后按最慢 rank 排序瓶颈，优先检查 C2 的第 33 个 tile、wk 的标量点积、全量 logits 往返、bitonic 屏障和全网格等待。每次改一个变量，保留精度和回退证据。最终以同栈原生路径、相同流量和时延约束下的有效输出 token/s/卡决策。
+
+## 5. 当前实测进展（2026-01-02，分支 `rsi-v5-iteration`）
+
+`origin/main` 为 `a36ff5f`；本分支已包含 `bd94e62` 与 `a36ff5f`，`git fetch origin main && git merge origin/main` 为 `Already up to date`。本轮工作提交在 `674bcac`，并已推送 `origin/rsi-v5-iteration`。
+
+| 项目 | 命令/环境 | 实测结果 |
+| --- | --- | --- |
+| 锁定源核对 | `python3 rsi/upstream.py sync && python3 rsi/upstream.py audit`（161 文件锁） | 通过；POD 钉住 `5b92e1354ea343784a65ec564bdd7ff173cd4ca8`，已安装 wheel 来自 `d488218`，差异已记录 |
+| 毕昇 POD 编译 | `python3 rsi/device.py --build-pod` | rc=0，生成 `build/pod_ep8.so` |
+| EP8 八卡差分 | node16，`TASK_QUEUE_ENABLE=0 torchrun --nproc-per-node=8 --master_port=29761 -m mega.check_pod` | 8 卡全部 rc=0；均匀路由、热点偏斜、零输入 rank、跨轮恢复通过 |
+| 跨层 KV | `python3 -u -m rsi.l2_l3 0 804 l2_l3_kv` | rc=0；`cases: 4`, `layers: [2,3]`, `max_relative_l2: 0.0`, `negative_control: true` |
+| 跨层 Attention | `python3 -u -m rsi.l2_l3 0 804 l2_l3_attn` | rc=0；`cases: 4`, `layers: [2,3]`, `max_relative_l2: 0.0216`, `negative_control: true` |
+
+本轮修复的两个设备问题：
+
+1. **KV 动态 UB 大小 0**：`decode_kv` 的第二次启动参数中动态 UB 传 0，改为 `219392` 字节后通过；`248 KiB` 和 `8 KiB` 均会挂起，保留此边界。
+2. **FlashMLA 后 SIMT 读表陈旧**：`kv::consume` 在 `flash_wo_b64` 之后读到 host 发布表的旧零缓存行，`LENGTH=0` 导致非法 GM 地址 `R6 + S8*4`（341）。仅用 `volatile` 指针但经 `__builtin_bit_cast` 会被编译器丢弃，最终将 `kv_core.hpp` 的 `kv::ptr` 及表/窗口访问改为真正的非缓存 `LDG.NC`/`STG.NC`，Attention 跨层通过且 KV 回归保持 `0.0`。
+
+当前边界不变：L3 的实际 mHC、Gate、MoE 与残差尚未接入两条诊断入口，L3 输入仍是测试注入；40 层单启动、真实权重全模型精度和吞吐尚未验证。下一步沿同一设备入口接 `hc_b64`、`hc_expert_b64`、`gate_b64` 与 `ep8_w4a4`，闭合 `hc2 → in3` 并推进 L0–39。
+
+exit: 0
