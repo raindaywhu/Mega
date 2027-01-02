@@ -107,14 +107,18 @@ def test_locked_metadata_waits():
     import os
     from pathlib import Path
 
-    from rsi import upstream
+    from rsi import device, upstream
 
     key = "pod/deep_gemm/include/deep_gemm/comm/mega_moe.hpp"
     if (upstream.DEFAULT / "files.json").exists():
         source = upstream.read_bundle(upstream.DEFAULT)[key]
     elif "MEGA_TEST_REUSE" in os.environ:
         path = Path(os.environ["MEGA_TEST_REUSE"]) / "include/deep_gemm_pod/comm/mega_moe.hpp"
-        source = path.read_text().replace("deep_gemm_pod", "deep_gemm").replace("MEGA_POD_", "DEEP_GEMM_")
+        source = (
+            device.pod_reference_comm(path.read_text())
+            .replace("deep_gemm_pod", "deep_gemm")
+            .replace("MEGA_POD_", "DEEP_GEMM_")
+        )
         assert upstream.digest(source) == upstream.HASHES[key]
     else:
         pytest.skip("optional pinned POD source check")

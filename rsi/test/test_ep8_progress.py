@@ -11,7 +11,7 @@ from rsi import check_pod_ub, device, upstream
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def locked_pod_header(tmp_path):
+def locked_pod_header(tmp_path, *, active_counts=False):
     check_pod_ub.check_binding(ROOT)
     reuse = Path(os.environ.get("MEGA_TEST_REUSE", ROOT / "build/reuse"))
     include = reuse / "include/deep_gemm_pod"
@@ -19,7 +19,10 @@ def locked_pod_header(tmp_path):
         bank = upstream.read_bundle(upstream.DEFAULT)
 
         def header(name):
-            return device.pod_header(bank["pod/" + device.DG_ROOT + name], name)
+            src = device.pod_header(bank["pod/" + device.DG_ROOT + name], name)
+            if name == "comm/mega_moe.hpp" and not active_counts:
+                return device.pod_reference_comm(src)
+            return src
     elif (include / "scheduler/mega_moe.hpp").exists():
         base = check_pod_ub.headers(reuse)
 
@@ -27,8 +30,12 @@ def locked_pod_header(tmp_path):
             if name in base:
                 return base[name]
             text = (include / name).read_text()
-            raw = text.replace("deep_gemm_pod", "deep_gemm").replace("MEGA_POD_", "DEEP_GEMM_")
+            comm = name == "comm/mega_moe.hpp"
+            original = device.pod_reference_comm(text) if comm else text
+            raw = original.replace("deep_gemm_pod", "deep_gemm").replace("MEGA_POD_", "DEEP_GEMM_")
             assert upstream.digest(raw) == upstream.HASHES["pod/" + device.DG_ROOT + name]
+            if comm and not active_counts:
+                return original
             assert device.pod_header(raw, name) == text
             return text
     else:

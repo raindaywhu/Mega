@@ -643,6 +643,58 @@ def dg_stage(src, name, arg, repo="deepgemm"):
 POD_STAGES = {"mega_mhc.hpp": "mega_mhc_dual_stage", "mega_moe.hpp": "mega_moe_a4_stage"}
 
 
+def pod_count_slots(src, *, restore=False):
+    """Isolate B64 non-LL count publishers without moving logical experts or stats."""
+
+    def edit(text, old, new):
+        return once(text, new, old) if restore else once(text, old, new)
+
+    anchor = "    constexpr bool kSlots = kUseSlotTable<kWorkspace, kLowLatency>;"
+    src = edit(
+        src,
+        anchor,
+        anchor
+        + """
+#if defined(MEGA_BACKBONE) && MEGA_POD_NATIVE_A4 && !MEGA_POD_PACKED_COMBINE && !MEGA_POD_COMBINE_URMA
+    constexpr bool kIsolateCounts = !kSlots && !kLowLatency && kConfig.native_a4 &&
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff && kConfig.num_ranks == 8 &&
+        kConfig.num_experts == 384 && kConfig.num_shared_experts == 1 &&
+        kConfig.num_max_tokens_per_rank == 64 && kConfig.num_topk == 6 &&
+        kConfig.hidden == 5120 && kConfig.intermediate_hidden == 2304;
+#else
+    constexpr bool kIsolateCounts = false;
+#endif
+    static_assert(!kIsolateCounts || (layout::kNumMaxExperts == 1024 && kNumCountsPerSector == 32));
+    const auto count_slot = [&](uint32_t dst, uint32_t local) __aicore__ __simt_callee__ {
+        if constexpr (!kIsolateCounts) return local;
+        // The global 32-expert sender boundary alternates at local 32 and 16.
+        // Separate writers by 32 unused words, including across source slices.
+        const uint32_t word = local + ((dst & 1u) << 4);
+        return word + (word & 32u);
+    };""",
+    )
+    src = edit(
+        src,
+        "kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)",
+        "kConfig.get_expert_recv_idx(rank_idx, count_slot(expert_idx / kNumExpertsPerRank, expert_idx % kNumExpertsPerRank))",
+    )
+    return edit(
+        src,
+        "kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)",
+        "kConfig.get_expert_recv_idx(src_rank_idx, count_slot(rank_idx, local_expert_idx))",
+    )
+
+
+def pod_reference_comm(text):
+    """Restore only the exact candidate before verifying source locks and original line numbers."""
+    if "kIsolateCounts" not in text:
+        return text
+    control = pod_count_slots(text, restore=True)
+    if pod_count_slots(control) != text:
+        raise ValueError("unexpected POD count layout transform")
+    return control
+
+
 def pod_header(src, name):
     # The upstream package build renames includes and C++ namespaces. Isolate
     # the JIT switches as well so A8 and A4 can coexist in one translation unit.
@@ -654,6 +706,8 @@ def pod_header(src, name):
     src = re.sub(r"\bDEEP_GEMM_(NATIVE_A4|COMBINE_URMA|PACKED_COMBINE)\b", r"MEGA_POD_\1", src)
     if name == "mega_mhc.hpp":
         src = hc_internal(hc_tiles(src), True)
+    if name == "comm/mega_moe.hpp":
+        src = pod_count_slots(src)
     if name == "mega_moe.hpp":
         # Reuse the existing AIC join after both readers have retired.
         # Publish output stores too, before either AIV releases cleanup.

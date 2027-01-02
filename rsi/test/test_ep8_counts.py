@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from rsi import check_ep8_counts as counts
-from rsi import upstream
+from rsi import device, upstream
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,14 +25,13 @@ def test_metadata_addresses(tmp_path):
         bundle = None
     for name in ("common.hpp", "layout/mega_moe.hpp", "layout/sym_buffer.hpp", "comm/mega_moe.hpp"):
         key = "pod/deep_gemm/include/deep_gemm/" + name
-        raw = (
-            bundle[key]
-            if bundle
-            else (reuse / name)
-            .read_text()
-            .replace("deep_gemm_pod", "deep_gemm")
-            .replace("MEGA_POD_", "DEEP_GEMM_")
-        )
+        if bundle:
+            raw = bundle[key]
+        else:
+            generated = (reuse / name).read_text()
+            if name == "comm/mega_moe.hpp":
+                generated = device.pod_reference_comm(generated)
+            raw = generated.replace("deep_gemm_pod", "deep_gemm").replace("MEGA_POD_", "DEEP_GEMM_")
         if upstream.digest(raw) != upstream.HASHES[key]:
             pytest.fail("unexpected POD header")
         text = raw.replace("deep_gemm", "deep_gemm_pod").replace(
