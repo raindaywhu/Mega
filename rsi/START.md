@@ -100,6 +100,7 @@ python3 rsi/loop.py status --state rsi/run-backbone-v12
 
 ## v12 主任务
 
+- **EP8 首次同步超时**　对照[现场报告](https://github.com/raindaywhu/Mega/issues/1#issuecomment-8299326230)和[独立设备补丁 3ea2558](https://github.com/raindaywhu/Mega/commit/3ea2558fb0cbbd43ef65eb720a359d137c538b11)。若现场已做等价修改，沿用原候选，不重复打补丁或重跑。若尚未修复，只在保留合编改动的隔离候选中核对两处 AIV 发送。保持 flag 3、等待及组内握手不变。检查实际产物中 `edge<Vector>` 先由 MTE3 到达，再由 S 等待，随后通知组内 12。采集路径的 `join_grid` 还要核对前后组内 3。若仍超时，停止扩展实验，回传首个阻塞阶段和指令。另有[离线协议测试 4e5af78](https://github.com/raindaywhu/Mega/commit/4e5af788c21cf472ea28e65461c85837687eba83)，只在独立测试工作树使用。设备补丁待 950DT 验证。
 - **3510 核间到达检查**　在生成设备包后、合编或重新上板前，从含检查器的工作树运行 `python3 rsi/check_inter_sync.py --root "$CANDIDATE" --generated`，其中 CANDIDATE 是实际在测候选根目录。只读源码时去掉 `--generated`，这不覆盖生成头。退出 1 表示发现不支持的直接调用，退出 2 表示检查不完整，先核对再上板。检查工具可单独使用，不需要切换在测分支。不要把命中问题的旧基线再发到设备复现超时。
 - 依据 Ascend C 3510 的 [arrive](https://asc.gitcode.com/api/SIMD-API/c_api/sync/inter_core_sync/asc_sync_inter_arrive.html) 与 [wait](https://asc.gitcode.com/api/SIMD-API/c_api/sync/inter_core_sync/asc_sync_inter_wait.html) 约束，AIV 的 inter-arrive 可选 MTE2、MTE3、V，不能用 S。inter-wait 可以用 S。检查器只筛直接写出的 `asc_sync_inter_arrive(PIPE_S, …)`，包括未激活分支，不展开宏、不判定别名、核类型或可见性。核对实际加载的二进制，按活跃分支和相同 flag 检查到达及等待指令。不要以全文件的指令总数推断已配对。同步超时先确认设备健康、进程退出和资源授权，保留当前候选的诊断证据。
 - 在独立工作树重新生成设备包。执行 python3 rsi/mpmd.py mega/target40/mpmd.json v12-pipe。确认全部离线回归包含固定上游和 v12 延迟生产者测试。合编 csrc/backbone40.asc，默认 pipe。检查 preflight、v12_smoke 与首个真实失败，不通过减层、切换诊断入口或放松精度推进。
