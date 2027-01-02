@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -232,11 +233,9 @@ using float8_e4m3_t=uint8_t;
     for entry, inc in (("kv", "index_score"), ("attention", "projections")):
         src = (folder / f"{entry}_entry.hpp").read_text()
         assert src.count("<<<") == 1
-        code += (
-            src.replace('#include "c2.hpp"', "")
-            .replace(f'#include "{inc}.hpp"', "")
-            .replace("<<<32,0,stream>>>", "")
-        )
+        host_src, launches = re.subn(r"<<<32,\d+,stream>>>", "", src)
+        assert launches == 1
+        code += host_src.replace('#include "c2.hpp"', "").replace(f'#include "{inc}.hpp"', "")
     code += r"""
 int main() {
     using namespace mega::v41;
