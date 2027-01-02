@@ -55,7 +55,7 @@ __aicore__ inline void join_grid() {
     asc_sync_pipe(PIPE_ALL);
     if ASC_IS_AIV {
         AscendC::CrossCoreWaitFlag<4, PIPE_S>(3);
-        asc_sync_inter_arrive(PIPE_S, 3);
+        asc_sync_inter_arrive(PIPE_V, 3);
         asc_sync_inter_wait(PIPE_S, 3);
         AscendC::CrossCoreSetFlag<4, PIPE_S>(3);
     } else {

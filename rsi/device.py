@@ -305,6 +305,7 @@ PROBES = {
     "qkv_wo_probe.asc": QKV,
     "flash_probe.asc": FLASH,
     "score_probe.asc": r"""
+#if defined(__NPU_ARCH__)
 #include "target40/index_score.hpp"
 #include <deep_gemm/paged_sparse_mqa_logits.hpp>
 #include <deep_gemm/fp8_gemm.hpp>
@@ -312,10 +313,13 @@ __global__ __mix__(1,2) void mega_score_probe(mega::v41::ScoreArgs a) {
     asc_init();
     mega::v41::index_score<false, 64, false>(a);
 }
+#endif
 """,
     "kv_probe.asc": r"""
+#if defined(__NPU_ARCH__)
 #include "kv_compress_epilog_v2_quant_fp4_g16.h"
 #include "kv_compress_epilog_v2_quant_fp8.h"
+#endif
 """,
     "hc_gate_probe.asc": r"""
 #include "target40/hc.hpp"
