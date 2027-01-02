@@ -643,6 +643,18 @@ def dg_stage(src, name, arg, repo="deepgemm"):
 POD_STAGES = {"mega_mhc.hpp": "mega_mhc_dual_stage", "mega_moe.hpp": "mega_moe_a4_stage"}
 
 
+# One local message per L0 sender. No raw addresses, row IDs or payload.
+OFFSET_PROBE = r"""
+        if (thread_idx == 0 and mega_gm_offsets != nullptr) {
+            uint32_t different = 0;
+            for (uint32_t peer = 0; peer < kConfig.num_ranks; ++peer)
+                different += (ub_offsets[peer] != mega_gm_offsets[peer]);
+            __asc_simt_vf::printf("MEGA_L0_OFFSETS rank=%u core=%u compared=%u different=%u\n",
+                                  rank_idx, core_idx, static_cast<uint32_t>(kConfig.num_ranks), different);
+        }
+"""
+
+
 def pod_header(src, name):
     # The upstream package build renames includes and C++ namespaces. Isolate
     # the JIT switches as well so A8 and A4 can coexist in one translation unit.
@@ -654,7 +666,28 @@ def pod_header(src, name):
     src = re.sub(r"\bDEEP_GEMM_(NATIVE_A4|COMBINE_URMA|PACKED_COMBINE)\b", r"MEGA_POD_\1", src)
     if name == "mega_mhc.hpp":
         src = hc_internal(hc_tiles(src), True)
+    if name == "comm/mega_moe.hpp":
+        src = once(
+            src,
+            "__ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats)",
+            "__ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,"
+            " __gm__ const volatile int64_t* mega_gm_offsets)",
+        )
+        # Diagnostic only. Keep the existing first rendezvous before any peer map.
+        anchor = "        // Zero this core's expert counters"
+        src = once(src, anchor, OFFSET_PROBE + anchor)
     if name == "mega_moe.hpp":
+        src = once(
+            src,
+            "float rms_eps, __gm__ int64_t* timer_data\n#if MEGA_POD_COMBINE_URMA",
+            "float rms_eps, __gm__ int64_t* timer_data, bool check_offsets\n#if MEGA_POD_COMBINE_URMA",
+        )
+        src = once(
+            src,
+            "core_idx, ub_offsets, cumulative_local_expert_recv_stats);",
+            "core_idx, ub_offsets, cumulative_local_expert_recv_stats,"
+            " check_offsets ? sym_buffer.offsets : nullptr);",
+        )
         # Reuse the existing AIC join after both readers have retired.
         # Publish output stores too, before either AIV releases cleanup.
         src = once(

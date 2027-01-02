@@ -27,7 +27,8 @@ template<bool Bias> void gate_b64(const Gate& g) {
     gates++;
 }
 template<bool Rms> void ep8_w4a4(bfloat16_t* out,int32_t* stats,const pod::layout::Weights& wt,
-    unsigned valid,float clamp,const pod::layout::SymBuffer& sym,bfloat16_t*,float) {
+    unsigned valid,float clamp,const pod::layout::SymBuffer& sym,bfloat16_t*,float,bool check_offsets) {
+    assert(!check_offsets);
     auto* v=initial+4+35*exps;
     assert(!Rms && valid==64 && sym.rank_idx==3 && sym.base==int64_t(v[0]) && clamp==10.f);
     assert(uintptr_t(out)==v[10] && uintptr_t(stats)==v[11]);

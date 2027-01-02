@@ -48,7 +48,7 @@ __aicore__ inline void run_expert(const ExpertLayer& e,ResidualState state,uintp
 #endif
     // Only the POD stage owns peer progress. A grid join is local to this rank.
     ep8_w4a4<false>(reinterpret_cast<__gm__ bfloat16_t*>(e.moe),
-        reinterpret_cast<__gm__ int32_t*>(e.stats),e.weights,64,10.f,e.sym,nullptr,0.f);
+        reinterpret_cast<__gm__ int32_t*>(e.stats),e.weights,64,10.f,e.sym,nullptr,0.f,epoch==1);
 #if defined(MEGA_BACKBONE) && MEGA_V9_SYNC==3
     if (ready) v9::edge<v9::LocalRelease>();
     else

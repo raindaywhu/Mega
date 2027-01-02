@@ -19,10 +19,10 @@ template<bool WithRms = false>
 __aicore__ inline void ep8_w4a4(
     __gm__ bfloat16_t* output, __gm__ int32_t* stats, const pod::layout::Weights& weights,
     unsigned valid_rows, float clamp, const pod::layout::SymBuffer& sym,
-    __gm__ bfloat16_t* rms_weight, float eps) {
+    __gm__ bfloat16_t* rms_weight, float eps, bool check_offsets=false) {
     pod::mega_moe_a4_stage<8, 384, 1, 64, 6, 5120, 2304, false,
         pod64.num_max_progress_blocks, bfloat16_t, WithRms, false, 0, false, 6, 64, 5120>(
-            output, stats, weights, valid_rows, clamp, sym, rms_weight, eps, nullptr);
+            output, stats, weights, valid_rows, clamp, sym, rms_weight, eps, nullptr, check_offsets);
     static_assert(pod::kNumL0Stages==2 && pod::kNumL1AStages==3 && pod::kNumSFStages==4);
     static_assert(pod::kNumEpilogueStages==2 && pod::kNumPullStages==3 && pod::kNumReduceStages==2);
     static_assert(pod::kLinear2Empty.base==2 && pod::kReduceEmpty.base==5);
