@@ -79,7 +79,7 @@ CPU 需要 PyTorch、pytest 和支持 C++20 的 g++。不安装上游算子包�
 
 ## 5. 当前实测进展（2026-01-02，分支 `rsi-v5-iteration`）
 
-`origin/main` 为 `a36ff5f`；本分支已包含 `bd94e62` 与 `a36ff5f`，`git fetch origin main && git merge origin/main` 为 `Already up to date`。本轮工作提交为 `674bcac`、`0a3f6a8`、`997f22a`，并已推送 `origin/rsi-v5-iteration`。
+`origin/main` 为 `a36ff5f`；本分支已包含 `bd94e62` 与 `a36ff5f`，`git fetch origin main && git merge origin/main` 为 `Already up to date`。本轮工作提交为 `674bcac`、`0a3f6a8`、`997f22a`、`7650cdd`、`bf92477`，并已推送 `origin/rsi-v5-iteration`。
 
 | 项目 | 命令/环境 | 实测结果 |
 | --- | --- | --- |
@@ -91,13 +91,17 @@ CPU 需要 PyTorch、pytest 和支持 C++20 的 g++。不安装上游算子包�
 | 回归（新种子） | `python3 -u -m rsi.l2_l3 0 9307 l2_l3_attn` | rc=0；`cases: 4`, `max_relative_l2: 0.0231`, `negative_control: true` |
 | 主机与设备回归 | `python3 -m pytest -q rsi/test/test_l23_device.py rsi/test/test_device.py rsi/test/test_pod.py` | 26 passed；KV coherence 标记改为设备侧 `KV_VOL`，`index_score` 主机头切片恢复 |
 | 探针翻译单元重编 | 毕昇重编 `score_probe`、`hc_gate_probe`、`pod_a4_probe`（`build/reuse`，复用参数） | 3/3 rc=0；修复后的 `kv_core.hpp`/`index_score.hpp` 不再破坏主机与设备共用头 |
+| HC→Gate 跨层入口 | `python3 -m mega.target40.hc_gate`（单卡，先跑 `mega_gate_b64` 再跑 `mega_hc_gate_b64`） | rc=0；`new_residual` 2.81e-11、`new_prev_mix` 1.48e-10、`new_post_mix` 7.77e-12、`new_comb_res_mix` 8.77e-11、`y_bf16` 5.96e-10、`y_fp8` 2.27e-08、`y_sf` 0；Gate topk 64 行唯一且与参考一致、ranking 误差 0、weights diff 3.09e-14；重复启动逐字节一致 |
+| HC→Gate 回归 | `python3 -m pytest -q rsi/test/test_l23_device.py rsi/test/test_device.py rsi/test/test_pod.py` | 26 passed in 16.21s；新增头文件未破坏主机 ABI 检查 |
 
-本轮修复的两个设备问题：
+本轮修复的设备问题：
 
 1. **KV 动态 UB 大小 0**：`decode_kv` 的第二次启动参数中动态 UB 传 0，改为 `219392` 字节后通过；`248 KiB` 和 `8 KiB` 均会挂起，保留此边界。
 2. **FlashMLA 后 SIMT 读表陈旧**：`kv::consume` 在 `flash_wo_b64` 之后读到 host 发布表的旧零缓存行，`LENGTH=0` 导致非法 GM 地址 `R6 + S8*4`（341）。仅用 `volatile` 指针但经 `__builtin_bit_cast` 会被编译器丢弃，最终将 `kv_core.hpp` 的 `kv::ptr` 及表/窗口访问改为真正的非缓存 `LDG.NC`/`STG.NC`，Attention 跨层通过且 KV 回归保持 `0.0`。
+3. **mHC comb 批步长**：`host_gm` 之前只写 `stride_batch=0`，导致 `gm_comb_res_mix.batch(sub_m_idx)` 的所有 token 都读 token 0 的组合矩阵；`new_residual` 第 0–7 行正确、8–15 行错误即由此产生。为 `host_gm` 增加 `stride_batch` 参数并按上游 16 设置输入/输出 comb 后，`new_residual` 全行误差降至 2.81e-11。
+4. **跨阶段复位残留 intra-block 信用**：HC 结束时在其 0–4（AIC→AIV）和 5–6（AIV→AIC）环标志上保留初始空闲信用；同一内核内接着启动 Gate 时，Gate 的首个 `wait_intra_block` 立即消费旧信用、读到尚未写入的零 `gate_scratch`，表现为所有行 topk 等于仅按 bias 的 topk。新增 `drain_hc_ring_credits()` 在 `hc_b64` 后逐 AIV 等待 0–4、逐 AIC 等待两路 AIV 的 5–6，再进入 Gate；`mega_gate_b64` 与 `mega_hc_gate_b64` 均通过，重复启动逐字节一致。`mega_gate_b64` 保留为独立 Gate 诊断接口。
 
-当前边界不变：L3 的实际 mHC、Gate、MoE 与残差尚未接入两条诊断入口，L3 输入仍是测试注入；40 层单启动、真实权重全模型精度和吞吐尚未验证。下一步沿同一设备入口接 `hc_b64`、`hc_expert_b64`、`gate_b64` 与 `ep8_w4a4`，闭合 `hc2 → in3` 并推进 L0–39。
+当前边界：HC→Gate 已在 `build/target40.so` 的 `mega_hc_gate_b64` 中完成单启动跨层差分；L3 的实际 MoE 与残差尚未接入 attention 诊断入口，L3 输入仍是测试注入；40 层单启动、真实权重全模型精度和吞吐尚未验证。下一步沿同一设备入口接 `hc_b64`、`hc_expert_b64`、`gate_b64` 与 `ep8_w4a4`，闭合 `hc2 → in3` 并推进 L0–39。
 
 后续修复提交 `997f22a` 将 KV 的 `volatile` 限定在设备侧（`KV_VOL`），避免主机 ABI 回归；`index_score.hpp` 的头切片与当前 `219392` 字节动态 UB 启动参数恢复主机检查。重建后 `target40.so` 与 `l2_l3_kv`、两版 `l2_l3_attn` 均再次通过。
 
