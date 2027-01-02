@@ -1,7 +1,7 @@
 #pragma once
 #include "sparse_stage.hpp"
 #include "engram_mx.hpp"
-#include "target40/v10.hpp"
+#include "target40/v11.hpp"
 
 namespace mega::v41::full {
 using namespace kv::backbone;
@@ -65,7 +65,7 @@ __aicore__ inline void pre_attention(const Record& rec,unsigned l,ResidualState 
     deep_gemm::layout::mega_mhc::NormArgs n{
         64,{0},{0},0,0,{5120,h.bf16},{5120,reinterpret_cast<uintptr_t>(q.x)},
         {80,reinterpret_cast<uintptr_t>(q.x_sf)},64};
-    hc_b64<false>(shifted_args<HC>(h,src,x,n));
+    hc_b64<false>(shifted_args<HC>(h,src,x,n),reinterpret_cast<v10::Slots>(t[kv::READ_IDS]),l+1);
     if (MEGA_V10_HC>=2 && l>0) {
         v10::publish_input(reinterpret_cast<v10::Slots>(t[kv::READ_IDS]),l+1);
         v9::edge<v9::InputRows>();
@@ -165,6 +165,7 @@ __global__ __mix__(1,2) void decode40(__gm__ const uint32_t* records,Partial par
             state=rec.init; x=rec.zero;
             v9::publish(ready,0);
             if constexpr (MEGA_V10_W || MEGA_V10_HC) v10::reset(ready);
+            if constexpr (MEGA_V11_HC==2 || MEGA_V11_QKV==2) v11::reset(ready);
         }
         pre_attention(rec,l,state,x);
         layer_attention(rec.attn,l,partial);
@@ -193,6 +194,9 @@ inline bool indexed(unsigned l) { return l==2 || l==8 || l==14 || (l>=20 && !(l%
 } // namespace mega::v41::full
 
 // Report the settings baked into this binary, independently of shell variables.
+extern "C" unsigned mega_v11_policy() {
+    return MEGA_V11_HC*100+MEGA_V11_QKV*10+MEGA_V11_WV;
+}
 extern "C" unsigned mega_v10_policy() {
     return MEGA_V10_Q*1000+MEGA_V10_W*10+MEGA_V10_HC;
 }

@@ -19,7 +19,7 @@ def _name(value):
 def backbone_grid(spec, ahead=True):
     """Expand the fixed stage ownership. The external POD epoch protocol needs separate EP8 evidence."""
     expected = dict(
-        program="decode40_v10",
+        program="decode40_v11",
         c2=[2, 8, 14],
         c1=20,
         refresh=[24, 28, 32, 36],
@@ -203,6 +203,50 @@ def v10_counts(scopes, profile):
     )
 
 
+# Each tuple gives the v10 outer policy and v11 (HC, QKV, Wv) switches.
+V11_PROFILES = {
+    "lean": ("lean", (0, 0, 0)),
+    "hc": ("lean", (1, 0, 0)),
+    "rows": ("lean", (2, 0, 0)),
+    "qkv": ("lean", (0, 1, 0)),
+    "split": ("lean", (0, 2, 0)),
+    "dma": ("lean", (0, 0, 2)),
+    "wv": ("lean", (0, 0, 1)),
+    "merged": ("lean", (1, 1, 0)),
+    "balanced": ("lean", (1, 1, 1)),
+    "fine": ("lean", (2, 2, 1)),
+    "m32": ("full", (0, 0, 0)),
+}
+
+
+def v11_counts(stages, profile):
+    outer, (hc, qkv, wv) = V11_PROFILES[profile]
+    report = v10_counts(v10_scopes(stages, outer), outer)
+    internal = report.pop("unchanged_collectives")
+    calls = internal["hc_epilogue"] // 2
+    layers = internal["qkv_internal"] // 3
+    if (calls, layers) != (80, 40):
+        raise ValueError("unexpected B64 layer geometry")
+    row_calls = calls - 1 if hc == 2 else 0
+    if hc:
+        internal["hc_epilogue"] = calls - row_calls  # L0 attention orders the reset
+    internal["qkv_internal"] = layers * (3 - qkv)
+    # First-hit loads only. Retries, fences and local ACKs are not free.
+    report.update(
+        internal=internal,
+        identified_collectives=report["affected_collectives"] + sum(internal.values()),
+        hc_min_ticket_reads=row_calls * (40 + 8) * 8,
+        qkv_min_ticket_reads=layers * (20 + 8 + 62) if qkv == 2 else 0,
+        hc_ticket_writes=row_calls * 64,
+        qkv_ticket_writes=layers * 30 if qkv == 2 else 0,
+        wv_mad_per_core=128 if wv == 1 or outer == "full" else 64,
+        wv_weight_passes=2 if outer == "full" else 1,
+        wv_pre_tail_mad=4 if wv == 1 else (64 if outer == "full" else 0),
+        wv_l0b_bytes=65536 if wv == 1 else 32768,
+    )
+    return report
+
+
 def v9_visibility(stages, scopes, tile_n=64, profile="v9"):
     """Causal reachability at stage boundaries, with explicit producer sets.
 
@@ -330,17 +374,19 @@ def v9_visibility(stages, scopes, tile_n=64, profile="v9"):
     return tickets
 
 
-def verify_backbone(spec, profile="full"):
+def verify_backbone(spec, profile="v11-balanced"):
 
     stages = backbone_grid(spec)
     # First check conservative storage generations and physical ownership.
     report = verify(expand_grid(stages))
     # Then independently require causal visibility with the actual scopes.
-    scopes = v10_scopes(stages, profile)
+    variant = profile.removeprefix("v11-") if profile.startswith("v11-") else None
+    outer = V11_PROFILES[variant][0] if variant else profile
+    scopes = v10_scopes(stages, outer)
     report.update(
         profile=profile,
-        **v10_counts(scopes, profile),
-        gate_reads={n: v9_visibility(stages, scopes, n, profile) for n in (64, 128)},
+        **(v11_counts(stages, variant) if variant else v10_counts(scopes, outer)),
+        gate_reads={n: v9_visibility(stages, scopes, n, outer) for n in (64, 128)},
     )
     return report
 

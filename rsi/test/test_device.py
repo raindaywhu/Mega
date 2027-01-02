@@ -249,7 +249,7 @@ using float8_e4m3_t=uint8_t;
     )
     shim = (ROOT / "tests/host/kv_abi.cpp").read_text()
     if backbone:
-        code += '#define MEGA_BACKBONE 1\n#include "target40/v10_config.hpp"\n'
+        code += '#define MEGA_BACKBONE 1\n#include "target40/v11_config.hpp"\n'
         shim = (
             shim.replace("calls[20]", "calls[1024]")
             .replace("const QKV& a)", "const QKV& a,uint32_t* slots=nullptr,unsigned epoch=0)")
@@ -486,6 +486,9 @@ extern "C" int walk(uint32_t *n,uint32_t *meta,int *owners){
         (3, 1, 1, 2, 64, 2),
         (3, 1, 1, 1, 32, 2),
         (3, 1, 1, 1, 64, 1),
+        (3, 1, 1, 1, 64, 1, 1, 1, 1),
+        (3, 1, 1, 1, 64, 1, 2, 2, 1),
+        (3, 1, 1, 1, 64, 1, 0, 0, 2),
     ],
 )
 def test_backbone_host_abi(package, tmp_path, policy):
@@ -502,6 +505,9 @@ def test_backbone_host_abi(package, tmp_path, policy):
             "-Ireuse/flash/csrc",
             f"-I{ROOT}/csrc",
             f"-I{folder}",
+            f"-DMEGA_V11_HC={policy[6] if len(policy) > 6 else 0}",
+            f"-DMEGA_V11_QKV={policy[7] if len(policy) > 6 else 0}",
+            f"-DMEGA_V11_WV={policy[8] if len(policy) > 6 else 0}",
             f"-DMEGA_V10_Q={policy[3] if len(policy) > 3 else 0}",
             f"-DMEGA_V10_W={policy[4] if len(policy) > 3 else 0}",
             f"-DMEGA_V10_HC={policy[5] if len(policy) > 3 else 0}",
@@ -521,7 +527,7 @@ def test_backbone_host_abi(package, tmp_path, policy):
     spec = json.loads((ROOT / "mega/target40/mpmd.json").read_text())["entries"]["mega_backbone40"]
     stages = mpmd.backbone_grid(spec, ahead=bool(policy[1]))
     scopes = mpmd.v9_scopes(stages, policy[0], bool(policy[1]))
-    q, w, hc = policy[3:] if len(policy) > 3 else (0, 0, 0)
+    q, w, hc = policy[3:6] if len(policy) > 3 else (0, 0, 0)
     if len(policy) > 3:
         profile = next(k for k, v in mpmd.V10_PROFILES.items() if v == (q, w, hc))
         scopes = mpmd.v10_scopes(stages, profile)
@@ -552,6 +558,7 @@ def test_backbone_host_abi(package, tmp_path, policy):
 from mega.check_backbone import replay_host
 path = {str(tmp_path / "backbone.so")!r}
 lib = ctypes.CDLL(path)
+assert lib.mega_v11_policy() == {policy[6] * 100 + policy[7] * 10 + policy[8] if len(policy) > 6 else 0}
 assert lib.mega_v10_policy() == {q * 1000 + w * 10 + hc}
 assert lib.mega_v9_policy() == {policy[0] * 100 + policy[2] * 10 + policy[1]}
 replay_host(path)
@@ -748,3 +755,85 @@ def test_v10_skewed_tiles(package, tmp_path, waves, rows):
         check=True,
     )
     subprocess.run(["./sync"], cwd=tmp_path, check=True, timeout=60)
+
+
+def test_v11_wv_inner_loop(package, tmp_path):
+    device.stage(package, tmp_path / "reuse", False)
+    wo = (tmp_path / "reuse/include/deep_gemm/experimental/v41f_wv_o_proj.hpp").read_text()
+    start = wo.index("        notify<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);")
+    end = wo.index("        // Hand L1 over to O-proj", start)
+    (tmp_path / "loop.inc").write_text(wo[start:end])
+    assert wo.count('#include "target40/v11_wv.inc"') == 1
+    assert "const uint32_t num_total_o_steps = num_m_tiles * kNumOKBlocks;" in wo
+    for mode in (0, 1, 2):
+        subprocess.run(
+            [
+                "g++",
+                "-std=c++20",
+                "-O2",
+                "-I.",
+                f"-I{ROOT}/csrc",
+                "-DMEGA_V10_W=64",
+                f"-DMEGA_V11_WV={mode}",
+                str(ROOT / "tests/host/v11_wv.cpp"),
+                "-o",
+                "wv",
+            ],
+            cwd=tmp_path,
+            check=True,
+        )
+        subprocess.run(["./wv"], cwd=tmp_path, check=True, timeout=30)
+
+
+def test_v11_hc_qkv_reuse(package, tmp_path):
+    device.stage(package, tmp_path / "reuse", False)
+    base = tmp_path / "reuse/include"
+    for folder, label in (("deep_gemm", "attn"), ("deep_gemm_pod", "expert")):
+        hc = (base / folder / "mega_mhc.hpp").read_text()
+        start = hc.index("        const bool mega_joint=")
+        end = hc.index("\n", hc.index("        const bool mega_rows=", start))
+        first = hc.index("#if MEGA_V11_HC", hc.index("// Admit the final chunk"))
+        last = hc.index("        epilogue.drain_flags();", first) + len("        epilogue.drain_flags();")
+        (tmp_path / (label + ".inc")).write_text(hc[start:end] + "\n" + hc[first:last])
+        assert (
+            hc.index("if (!mega_joint)")
+            < hc.index("asc_sync_intra_wait(PIPE_MTE3, kIntraPrenormFlagOffset")
+            < hc.index("if (!mega_rows)")
+            < first
+        )
+        assert hc.count("asc_sync_inter_arrive(") == 2
+    q = (base / "deep_gemm/experimental/v41f_qkv_lora.hpp").read_text()
+    assert (
+        q.index("mega_column=n_idx/BLOCK_N")
+        < q.index("v11::down_done(")
+        < q.index("set_intra_block(PIPE_FIX, 0, kQKVReadyEvent)")
+    )
+    assert (
+        q.index("subblock_idx, kQKVReadyEvent);")
+        < q.index("v11::down_read(")
+        < q.index("copy_gm_to_ub(Layout::kInput")
+    )
+    assert (
+        q.index("0, kQReadyEvent);")
+        < q.index("if (mega_slots) asc_sync_inter_wait(PIPE_MTE2, 2)")
+        < q.index("copy_gm_to_l1<true>(l1a[k_block_idx]")
+    )
+    for mode in (1, 2):
+        subprocess.run(
+            [
+                "g++",
+                "-std=c++20",
+                "-O2",
+                "-pthread",
+                "-I.",
+                f"-I{ROOT}/csrc",
+                f"-DMEGA_V11_HC={mode}",
+                "-DMEGA_V11_QKV=2",
+                str(ROOT / "tests/host/v11_sync.cpp"),
+                "-o",
+                "sync",
+            ],
+            cwd=tmp_path,
+            check=True,
+        )
+        subprocess.run(["./sync"], cwd=tmp_path, check=True, timeout=60)

@@ -158,7 +158,7 @@ def flash_tiles(src):
         """#include "config.h"
 #ifdef MEGA_BACKBONE
 #include <utils/debug/asc_assert.h>
-#include "target40/v10.hpp"
+#include "target40/v11.hpp"
 #endif""",
     )
     marker = "sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params"
@@ -247,6 +247,232 @@ def flash_tiles(src):
     )
 
 
+def hc_internal(src, pod):
+    """Both HC specializations have one complete B64 chunk and M8 readers."""
+    if not pod:
+        marker = "mega_mhc_kernel_stage(const KernelArgs& layer_args)"
+        src = once(src, marker, marker[:-1] + TILE_ARGS + ")")
+    # POD and non-POD have the same protocol, even if comments diverge.
+    norm = "            if (m_block_base_idx + kNumMBlocksPerChunk >= num_m_blocks)\n                asc_sync_inter_arrive(PIPE_MTE3, kFFTSChunkFlagOffset + kNumChunkStages);"
+    src = once(
+        src,
+        norm,
+        """#if MEGA_V11_HC
+            if (!mega_joint)
+#endif
+"""
+        + norm,
+    )
+    marker = "        uint32_t chunk_stage_idx = 0;"
+    base = "Expert" if pod else "Attn"
+    src = once(
+        src,
+        marker,
+        marker
+        + """
+#if MEGA_V11_HC
+        static_assert(BLOCK_M==16 && SUB_BLOCK_M==8 && kEpilogueBlockM==8 &&
+                      kMixOnTailAIVs && kFullMBlocks && kNumKSplits==8 &&
+                      kNumAICoresPerSplit==4 && NORM_BLOCK_H==1024 && SHAPE_H==5120 &&
+                      kNumMBlocksPerChunk*BLOCK_M>=64);
+        const bool mega_joint=mega_slots && shape_m==64;
+        const bool mega_rows=mega_joint && MEGA_V11_HC==2 && """
+        + ("true" if pod else "mega_epoch>1")
+        + """;
+#endif""",
+    )
+    marker = "            asc_sync_inter_arrive(PIPE_MTE3, kFFTSChunkFlagOffset + chunk_stage_idx);"
+    src = once(
+        src,
+        marker,
+        """#if MEGA_V11_HC
+            if (!mega_rows)
+#endif
+"""
+        + marker,
+    )
+    marker = "        epilogue.drain_steps();"
+    return once(
+        src,
+        marker,
+        """#if MEGA_V11_HC
+        if (mega_joint) {
+            if (mega_rows)
+                ::mega::v41::v11::hc_rows<::mega::v41::v11::"""
+        + base
+        + """>(mega_slots,mega_epoch);
+            else
+                asc_sync_inter_wait(PIPE_MTE2,kFFTSChunkFlagOffset);
+            epilogue.norm_quant.prepare(kNumEpilogueMBlocksPerChunk);
+            epilogue.norm_quant.drain();
+            epilogue.mix.prepare(kNumEpilogueMBlocksPerChunk);
+            epilogue.mix.drain();
+        } else
+#endif
+"""
+        + marker,
+    )
+
+
+def qkv_internal(src):
+    src = once(src, "bool mega_heads=false\n) {", "bool mega_heads=false" + TILE_ARGS + "\n) {")
+    src = once(
+        src, "mega_slots && SHAPE_N==32768);", "mega_slots && SHAPE_N==32768, mega_slots, mega_epoch);"
+    )
+    marker = "        uint32_t m_block_idx, n_block_idx, sf_stage_idx = 0, l0_stage_idx = 0;"
+    src = once(
+        src,
+        marker,
+        marker
+        + """
+#if MEGA_V11_QKV == 2
+        static_assert(kSingleMBlock && BLOCK_M==64 && BLOCK_N==64 && kQKVDim==1792 && kQLoraDim==1280);
+        unsigned mega_column=28;
+#endif""",
+    )
+    marker = "            const auto sfb = gm_sfb.index(n_idx, 0);"
+    src = once(
+        src,
+        marker,
+        marker
+        + """
+#if MEGA_V11_QKV == 2
+            // Use the scheduler's actual N, not the physical core ID.
+            mega_column=n_idx/BLOCK_N;
+#endif""",
+    )
+    marker = "        asc_sync_inter_arrive(PIPE_FIX, 0);\n        asc_sync_inter_wait(PIPE_FIX, 0);"
+    src = once(
+        src,
+        marker,
+        """#if MEGA_V11_QKV == 2
+        if (mega_slots) {
+            if (mega_column<28)
+                ::mega::v41::v11::down_done(mega_slots,mega_column,mega_epoch);
+        } else
+#endif
+        {
+"""
+        + marker
+        + """
+        }""",
+    )
+    marker = "            wait_intra_block(PIPE_MTE2, subblock_idx, kQKVReadyEvent);"
+    src = once(
+        src,
+        marker,
+        marker
+        + """
+#if MEGA_V11_QKV == 2
+            if (mega_slots)
+                ::mega::v41::v11::down_read(mega_slots,subblock_idx,mega_epoch);
+#endif""",
+    )
+    # Remove the matching intra-team credit as well. Both AIV branches
+    # (populated and empty) must retain that credit in the diagnostics.
+    early = "set_intra_block(PIPE_MTE3, subblock_idx, kQFirstReadyEvent);"
+    if src.count(early) != 2:
+        raise ValueError("unexpected Q first-slice producers")
+    src = src.replace(
+        early,
+        """
+#if MEGA_V11_QKV
+                        if (!mega_slots)
+#endif
+                        """
+        + early,
+    )
+    marker = "        wait_intra_block(PIPE_FIX, 0, kQFirstReadyEvent);"
+    src = once(
+        src,
+        marker,
+        """#if MEGA_V11_QKV
+        if (!mega_slots)
+#endif
+"""
+        + marker,
+    )
+    marker = "        asc_sync_inter_arrive(PIPE_FIX, 1);"
+    src = once(
+        src,
+        marker,
+        """#if MEGA_V11_QKV
+        if (!mega_slots)
+#endif
+"""
+        + marker,
+    )
+    marker = "        asc_sync_inter_wait(PIPE_MTE2, 1);"
+    src = once(
+        src,
+        marker,
+        """#if MEGA_V11_QKV
+        if (mega_slots) asc_sync_inter_wait(PIPE_MTE2, 2);
+        else
+#endif
+"""
+        + marker,
+    )
+    marker = "                    if (m_idx == 0 and first_n and k_block_idx == 1)\n                        asc_sync_inter_wait(PIPE_MTE2, 2);"
+    return once(
+        src,
+        marker,
+        """#if MEGA_V11_QKV
+                    if (!mega_slots)
+#endif
+"""
+        + marker,
+    )
+
+
+def wv_internal(src):
+    marker = "            const auto sfa_wv = gm_sfa_wv.batch(group_idx).index(m_idx, 0);"
+    src = once(
+        src,
+        marker,
+        marker
+        + """
+#if MEGA_V11_WV == 1
+            if constexpr (BLOCK_M==64 && kSingleMBlock) {
+                if (mega_slots) {
+#include "target40/v11_wv.inc"
+                    continue;
+                }
+            }
+#endif""",
+    )
+    # Alternate DMA-only control preserves the original 64-row MAD order.
+    start = src.index("#if MEGA_V10_W")
+    end = src.index("                if (m_tile_idx + 1 == num_m_tiles", start)
+    body = src[start:end]
+    if body.count("copy_gm_to_l1_mx(") != 2 or body.count("copy_gm_to_l1(") != 2:
+        raise ValueError("unexpected Wv loads")
+    return once(
+        src,
+        body,
+        """#if MEGA_V11_WV == 2
+                if (mega_slots && k_block_idx==0) {
+                    static_assert(BLOCK_M==64 && kSingleMBlock && kAIVStreamsWv);
+                    wait<PIPE_MTE1, PIPE_MTE2>(kWvSFEmpty,wv_sf_stage_idx);
+                    copy_gm_to_l1_mx(l1_sfb_wv[wv_sf_stage_idx],sfb_wv.index(0,0),BLOCK_N_WV,kChunkWvSFK,kL2CtrlB);
+                    for(unsigned h=0;h<2;++h) {
+                        ::mega::v41::v10::await(mega_slots,::mega::v41::v10::Scale+2*h,2,1,mega_epoch);
+                        copy_gm_to_l1(l1a_wv[l1_stage_idx].offset_bytes(h*32*kDataBlockBytes),
+                                      a_wv.index(h*32,0),32,BLOCK_K,kL2CtrlA);
+                        copy_gm_to_l1_mx(l1_sfa_wv[wv_sf_stage_idx].offset_bytes(h*32*kChunkWvSFK*sizeof(int16_t)),
+                                         sfa_wv.index(h*32,0),32,kChunkWvSFK,kL2CtrlA);
+                    }
+                    notify<PIPE_MTE2, PIPE_MTE1>(kWvL1Full,l1_stage_idx);
+                    notify<PIPE_MTE2, PIPE_MTE1>(kWvSFFull,wv_sf_stage_idx);
+                } else
+#endif
+                {
+"""
+        + body
+        + "                }\n",
+    )
+
+
 def dg_stage(src, name, arg, repo="deepgemm"):
     # Keep upstream internal returns inside the new device function. Never
     # substitute these statements directly into the layer loop.
@@ -258,6 +484,8 @@ def dg_stage(src, name, arg, repo="deepgemm"):
     else:
         src = once(src, prefix, stage)
     src = once(src, "    asc_init();", "    // Caller owns one-time initialization.")
+    if name == "mega_mhc_kernel" and repo == "deepgemm":
+        src = hc_internal(src, False)
     if name == "mega_gate_impl":
         src = once(
             src,
@@ -300,9 +528,9 @@ def dg_stage(src, name, arg, repo="deepgemm"):
                     }""",
         )
     if name == "v41f_qkv_lora_kernel":
-        src = qkv_tiles(src)
+        src = qkv_internal(qkv_tiles(src))
     if name == "v41f_wv_o_proj_kernel":
-        src = wo_tiles(src)
+        src = wv_internal(wo_tiles(src))
         # Separate both the host argument type and device constants/helpers.
         src = src.replace("deep_gemm::experimental", "deep_gemm::mega_wo")
     if any(key in src for key in ("__global__", "get_replicated_args<", "asc_init();", "<<<")):
@@ -323,7 +551,7 @@ def pod_header(src, name):
     src = re.sub(r"\bdeep_gemm\b", "deep_gemm_pod", src)
     src = re.sub(r"\bDEEP_GEMM_(NATIVE_A4|COMBINE_URMA|PACKED_COMBINE)\b", r"MEGA_POD_\1", src)
     if name == "mega_mhc.hpp":
-        src = hc_tiles(src)
+        src = hc_internal(hc_tiles(src), True)
     if name == "mega_moe.hpp":
         # Reuse the existing AIC join after both readers have retired.
         # Publish output stores too, before either AIV releases cleanup.
@@ -900,9 +1128,12 @@ def main():
                 command = remote.build_args(Path(root), source, tmp, reuse=True)
                 if name == "backbone40":
                     for var, default, values in (
-                        ("MEGA_V10_Q", "2", ("0", "1", "2")),
-                        ("MEGA_V10_W", "32", ("0", "32", "64")),
-                        ("MEGA_V10_HC", "2", ("0", "1", "2")),
+                        ("MEGA_V11_HC", "1", ("0", "1", "2")),
+                        ("MEGA_V11_QKV", "1", ("0", "1", "2")),
+                        ("MEGA_V11_WV", "1", ("0", "1", "2")),
+                        ("MEGA_V10_Q", "1", ("0", "1", "2")),
+                        ("MEGA_V10_W", "64", ("0", "32", "64")),
+                        ("MEGA_V10_HC", "1", ("0", "1", "2")),
                     ):
                         option = os.getenv(var, default)
                         if option not in values:

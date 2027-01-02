@@ -20,9 +20,16 @@ if [[ $mode != build ]]; then
 fi
 # Direct v8 invocation retains the all-grid control.
 label=v8
+if [[ -z ${MEGA_V11_PROFILE:-} ]]; then
+    export MEGA_V11_HC=0 MEGA_V11_QKV=0 MEGA_V11_WV=0
+fi
 if [[ -n ${MEGA_V10_PROFILE:-} ]]; then
     [[ $MEGA_V10_PROFILE =~ ^(v9|q|heads|sf|wv|out|full|wide|single|lean)$ ]] || exit 2
     label=v10-$MEGA_V10_PROFILE
+    if [[ -n ${MEGA_V11_PROFILE:-} ]]; then
+        [[ $MEGA_V11_PROFILE =~ ^(lean|hc|rows|qkv|split|dma|wv|merged|balanced|fine|m32)$ ]] || exit 2
+        label=v11-$MEGA_V11_PROFILE
+    fi
 elif [[ -z ${MEGA_V9_PROFILE:-} ]]; then
     export MEGA_V9_SYNC=0 MEGA_V9_PEAKS=0 MEGA_V9_AHEAD=0 MEGA_V9_WINDOW=0
 else
@@ -40,7 +47,11 @@ git rev-parse HEAD | tee "$log/commit"
 git status --short
 python3 rsi/upstream.py audit
 if [[ -n ${MEGA_V10_PROFILE:-} ]]; then
-    python3 rsi/mpmd.py mega/target40/mpmd.json "$MEGA_V10_PROFILE"
+    if [[ -n ${MEGA_V11_PROFILE:-} ]]; then
+        python3 rsi/mpmd.py mega/target40/mpmd.json "v11-$MEGA_V11_PROFILE"
+    else
+        python3 rsi/mpmd.py mega/target40/mpmd.json "$MEGA_V10_PROFILE"
+    fi
 else
     python3 rsi/mpmd.py mega/target40/mpmd.json > /dev/null
 fi

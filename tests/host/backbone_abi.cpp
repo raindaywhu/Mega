@@ -64,7 +64,8 @@ void index_score_online(const ScoreArgs& s,uint16_t* peaks=nullptr) {
     assert(s.cache.addr==row(layer)[kv::INDEX_K]);
     ++online_count;
 }
-template<bool Row> void hc_b64(const HC& h) {
+template<bool Row> void hc_b64(const HC& h,uint32_t* slots=nullptr,unsigned epoch=0) {
+    assert(uintptr_t(slots)==row(layer)[kv::READ_IDS] && epoch==layer+1);
     assert(!Row && projections==layer && exps==layer);
     auto v=expert(layer);
     bool inject=layer==1 || layer==14;

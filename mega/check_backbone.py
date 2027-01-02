@@ -294,6 +294,12 @@ def run(mode, folder):
         capture=data is not None,
         paired=policy == "paired",
     )
+    policy11 = model.lib.mega_v11_policy()
+    inner = dict(hc=policy11 // 100, qkv=policy11 // 10 % 10, wv=policy11 % 10)
+    for k, v in inner.items():
+        key = "MEGA_V11_" + k.upper()
+        if key in os.environ and os.environ[key] != str(v):
+            raise ValueError(f"{key} does not match compiled v11 policy")
     binary_tiles = model.lib.mega_v10_policy()
     tiles = dict(q=binary_tiles // 1000, w=binary_tiles // 10 % 100, hc=binary_tiles % 10)
     for k, v in tiles.items():
@@ -433,6 +439,7 @@ def run(mode, folder):
             sparse_policy=policy,
             schedule=schedule,
             tiles=tiles,
+            inner=inner,
             event_us=measured,
             engram_rows={str(k): dict(hits=w.hits, fetched=w.fetched) for k, w in model.windows.items()},
             roots=nroots,

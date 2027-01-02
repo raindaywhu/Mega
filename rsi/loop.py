@@ -693,7 +693,7 @@ def run(a, m):
                 ctx += (
                     "\n先读 device-preflight.json。首轮状态 "
                     + s["preflight"]
-                    + "。先修 csrc/backbone40.asc 整体合编和重入问题，再用本关定位数值差异。读 docs/V10.md、docs/V9.md、docs/V8.md、docs/V7.md 和 docs/L23_DEVICE.md。预检不晋级，保留 v6 和 v7。单卡仅编译八卡候选，禁止单卡进入 EP。独立测试加强输入与负控。"
+                    + "。先修 csrc/backbone40.asc 整体合编和重入问题，再用本关定位数值差异。读 docs/V11.md、docs/V10.md、docs/V9.md、docs/V8.md、docs/V7.md 和 docs/L23_DEVICE.md。预检不晋级，保留 v6 和 v7。单卡仅编译八卡候选，禁止单卡进入 EP。独立测试加强输入与负控。"
                 )
             save("PLANNING")
             index = base.get("upstream/INDEX.md", "")
@@ -932,7 +932,7 @@ def main():
     parser.add_argument("--ssh", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--env", default="")
-    parser.add_argument("--state", type=Path, default=HERE / "run-backbone-v10")
+    parser.add_argument("--state", type=Path, default=HERE / "run-backbone-v11")
     parser.add_argument("--mission", type=Path, default=HERE / "mission.json")
     parser.add_argument(
         "--upstream", type=Path, default=upstream.DEFAULT, help="verified upstream.py sync cache"

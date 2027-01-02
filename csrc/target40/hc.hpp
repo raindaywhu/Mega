@@ -10,9 +10,9 @@ using Gate = deep_gemm::mega_gate::layout::KernelArgs<bfloat16_t>;
 // BF16+FP8 branch only. Route with BF16, choose row SF for the expert
 // control and column SF for input projection. Never infer A4 from FP8 here.
 template<bool RowSF>
-__aicore__ inline void hc_b64(const HC& args) {
+__aicore__ inline void hc_b64(const HC& args,__gm__ uint32_t* slots=nullptr,unsigned epoch=0) {
     deep_gemm::mega_mhc::mega_mhc_kernel_stage<
-        4 * 5120, 1024, 1, RowSF, true, true, 8, true, 16, true, true>(args);
+        4 * 5120, 1024, 1, RowSF, true, true, 8, true, 16, true, true>(args,slots,epoch);
     retire_hc_b64();
 }
 

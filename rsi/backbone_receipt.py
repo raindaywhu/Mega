@@ -32,11 +32,24 @@ def validate(mode, records, binary):
         )
     ):
         raise ValueError("invalid v10 tiles")
+    inner = first.get("inner")
+    if inner is not None and (
+        not isinstance(inner, dict)
+        or set(inner) != {"hc", "qkv", "wv"}
+        or any(type(v) is not int or v not in (0, 1, 2) for v in inner.values())
+        or (
+            any(inner.values())
+            and (tiles != dict(q=1, w=64, hc=1) or not schedule or schedule["sync"] != 3)
+        )
+    ):
+        raise ValueError("invalid v11 policy")
     samples = first.get("event_us", [])
     if not isinstance(samples, list) or (samples and (not smoke or tiles is None or len(samples) > 99)):
         raise ValueError("invalid timing evidence")
     routes_checked = cache_rows_checked = False
     for rank, r in enumerate(records):
+        if r.get("inner") != inner:
+            raise ValueError("mixed v11 policies")
         if r.get("tiles") != tiles:
             raise ValueError("mixed v10 tiles")
         timings = r.get("event_us", [])
@@ -107,6 +120,7 @@ def validate(mode, records, binary):
         sparse_policy=first["sparse_policy"],
         schedule=schedule,
         tiles=tiles,
+        inner=inner,
         slowest_step_us=[max(r["event_us"][i] for r in records) for i in range(len(samples))],
         provenance=first["provenance"],
         routes_checked=routes_checked,

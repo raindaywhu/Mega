@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from rsi.backbone_receipt import validate
-from rsi.mpmd import V10_PROFILES
+from rsi.mpmd import V10_PROFILES, V11_PROFILES
 
 
 def quantiles(xs):
@@ -15,13 +15,23 @@ def quantiles(xs):
     return {f"p{p}_us": ordered[math.ceil(p * len(xs) / 100) - 1] for p in (50, 95)}
 
 
-def compare(folder, profile):
+def compare(folder, profile, control=None):
+    v11 = control is not None
+    if not v11:
+        control = "v9"
+    choices = V11_PROFILES if v11 else V10_PROFILES
     runs = [Path(p).resolve() for p in (folder / "runs").read_text().splitlines()]
-    if profile == "v9" or profile not in V10_PROFILES or len(runs) != 4 or len(set(runs)) != 4:
+    if (
+        profile == control
+        or profile not in choices
+        or control not in choices
+        or len(runs) != 4
+        or len(set(runs)) != 4
+    ):
         raise ValueError("need four distinct runs and a candidate")
     legs = []
     baseline = None
-    for run, label in zip(runs, ("v9", profile, profile, "v9"), strict=True):
+    for run, label in zip(runs, (control, profile, profile, control), strict=True):
         commit = (run / "commit").read_text().strip()
         if not re.fullmatch("[0-9a-f]{40}", commit):
             raise ValueError("missing source revision")
@@ -31,7 +41,11 @@ def compare(folder, profile):
         xs = summary["slowest_step_us"]
         if not xs or saved != summary or summary["status"] != "SYNTHETIC_PASS":
             raise ValueError("missing samples or stale summary")
-        if summary["tiles"] != dict(zip(("q", "w", "hc"), V10_PROFILES[label], strict=True)) or summary[
+        outer, switches = V11_PROFILES[label] if v11 else (label, (0, 0, 0))
+        expected = dict(zip(("hc", "qkv", "wv"), switches, strict=True))
+        if (v11 or summary["inner"] is not None) and summary["inner"] != expected:
+            raise ValueError("unexpected v11 binary or leg order")
+        if summary["tiles"] != dict(zip(("q", "w", "hc"), V10_PROFILES[outer], strict=True)) or summary[
             "schedule"
         ] != dict(sync=3, peaks=1, ahead=1, window=1):
             raise ValueError("unexpected binary policy or leg order")
@@ -53,13 +67,15 @@ def compare(folder, profile):
         )
     grouped = {
         k: quantiles([x for leg in legs if leg["profile"] == k for x in leg["slowest_step_us"]])
-        for k in ("v9", profile)
+        for k in (control, profile)
     }
     reduction = {
-        k.removesuffix("_us"): 100 * (1 - grouped[profile][k] / a) for k, a in grouped["v9"].items()
+        k.removesuffix("_us"): 100 * (1 - grouped[profile][k] / a) for k, a in grouped[control].items()
     }
     return dict(
         status="SYNTHETIC_ABBA",
+        control=control,
+        candidate=profile,
         commit=commit,
         samples_per_leg=len(xs),
         pages=summary["pages"],
@@ -75,7 +91,7 @@ def compare(folder, profile):
 
 if __name__ == "__main__":
     folder = Path(sys.argv[1])
-    result = compare(folder, sys.argv[2])
+    result = compare(folder, sys.argv[2], *sys.argv[3:])
     dest = folder / "comparison.json"
     dest.write_text(json.dumps(result, indent=2) + "\n")
     print(dest, result["status"], result["grouped"], result["latency_reduction_percent"])

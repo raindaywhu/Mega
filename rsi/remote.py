@@ -213,7 +213,7 @@ def reserved_group(req, stack):
 def backbone_smoke(d):
     # The pinned checker, outside the mutable candidate, produces eight rank
     # receipts. Its result has no authority over a model or service gate.
-    folder = d / "v10-smoke"
+    folder = d / "v11-smoke"
     folder.mkdir()
     args = [
         sys.executable,
@@ -298,7 +298,7 @@ def preflight(req, d, root, stack):
         if backbone not in reports or pod.get("status") != "COMPILED":
             return dict(
                 status=pod.get("status", "DEV_INCOMPLETE") if backbone in reports else "DEV_INCOMPLETE",
-                detail="need v10 and POD builds",
+                detail="need v11 and POD builds",
                 **report,
             )
     if not reserved_group(req, stack):
@@ -344,7 +344,7 @@ def develop(req, d, root, stack):
         return dict(status="NPU_BUILD_FAIL", detail=log)
     if req.get("reserved_ep8") is True:
         if source != "csrc/backbone40.asc" or "device_tree" not in req:
-            return dict(status="DEV_INCOMPLETE", detail="EP8 requires the v10 translation unit")
+            return dict(status="DEV_INCOMPLETE", detail="EP8 requires the v11 translation unit")
         os.link(d / "build/target40.so", d / "build/backbone40.so")
         try:
             rc, log = call(build_args(root, "csrc/pod_ep8.asc", "build/pod_ep8.so", reuse=True), d, 240)
@@ -364,7 +364,7 @@ def develop(req, d, root, stack):
         trial = backbone_smoke(d)
         if trial["status"] != "SYNTHETIC_PASS":
             return trial
-        results["v10_smoke"] = trial
+        results["v11_smoke"] = trial
     if "device_tree" in req and "l2_l3_attn" in req["checks"]:
         edge = edge_check(d, device)
         if edge["status"] != "EDGE_PASS":
@@ -502,6 +502,7 @@ def execute(req):
                 "docs/DEVICE_REUSE.md",
                 "docs/POD_A4W4.md",
                 "docs/L23_DEVICE.md",
+                "docs/V11.md",
                 "docs/V10.md",
                 "docs/V9.md",
                 "docs/V8_REVIEW.md",
