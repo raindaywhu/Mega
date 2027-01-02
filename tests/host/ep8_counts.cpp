@@ -1,0 +1,84 @@
+// Only arithmetic on synthetic addresses. No copies to or from device memory.
+#include <deep_gemm_pod/common.hpp>
+#define __CCE__
+#include <deep_gemm_pod/layout/sym_buffer.hpp>
+#undef __CCE__
+#include <deep_gemm_pod/layout/mega_moe.hpp>
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <map>
+
+using deep_gemm_pod::kNumAICores;
+using deep_gemm_pod::kL2SectorBytes;
+namespace simt { constexpr unsigned ceil_div(unsigned a,unsigned b) { return (a+b-1)/b; } }
+namespace layout = deep_gemm_pod::mega_moe::layout;
+constexpr layout::Workspace kWorkspace{
+    {8, 384, 1, 64, 6, 5120, 2304, layout::PodUnionSync::kOff, true}};
+constexpr auto& kConfig = kWorkspace.config;
+constexpr unsigned kNumExpertsPerRank = 48;
+static_assert(kWorkspace.num_aligned_bytes == 299892736);
+static_assert(kNumAICores == 32 && kL2SectorBytes == 128);
+static_assert(layout::kNumMaxExperts == 1024 && layout::kCountArrivalBit == (1u << 24));
+
+int main() {
+    using std::min;
+    using std::max;
+    constexpr unsigned kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
+    #include "teams.inc"
+    assert(num_metadata_cores == 12);
+    constexpr uint32_t meta_bank = 0;
+    constexpr bool kSlots = false;
+    // Simulate a different mapping in each process and remap to (dst, offset).
+    using Key = std::pair<unsigned, uint64_t>;
+    std::map<Key, std::pair<unsigned,unsigned>> sent;
+    for (unsigned rank_idx=0; rank_idx<8; ++rank_idx) {
+        uint64_t peers[8];
+        for (unsigned d=0; d<8; ++d)
+            peers[d]=0x100000000ull + ((3*d+rank_idx)%8)*0x20000000ull;
+        uint64_t buffer=peers[rank_idx];
+        int64_t ub_offsets[8];
+        uint32_t ub_expert_send_count[384]{};
+        for (unsigned d=0; d<8; ++d) {
+            ub_offsets[d]=int64_t(peers[d])-int64_t(buffer);
+            // Include zero counts: every expert must receive an arrival word.
+            for (unsigned e=0; e<6; ++e) ub_expert_send_count[d*48+e]=8;
+        }
+        for (uint32_t core_idx=0; core_idx<num_metadata_cores; ++core_idx) {
+            #include "experts.inc"
+            auto asc_stcg = [&](uint32_t* ptr, uint32_t value) {
+                auto addr=reinterpret_cast<uintptr_t>(ptr);
+                unsigned dst=0;
+                while (dst<8 && addr-peers[dst]>=kWorkspace.num_aligned_bytes) ++dst;
+                assert(dst<8);
+                assert(sent.emplace(Key{dst,addr-peers[dst]},std::pair{core_idx,value}).second);
+            };
+            for (unsigned thread_idx=0; thread_idx<layout::kNumDispatchThreads; ++thread_idx) {
+                #include "send.inc"
+            }
+        }
+    }
+    assert(sent.size()==3072);
+    unsigned bypass=0, empty=0;
+    for (unsigned dst=0; dst<8; ++dst) {
+        const uint64_t buffer=0x800000000ull;
+        for (uint32_t core_idx=0; core_idx<32; ++core_idx)
+        for (uint32_t local_expert_idx=core_idx; local_expert_idx<48; local_expert_idx+=32)
+        for (uint32_t src_rank_idx=0; src_rank_idx<8; ++src_rank_idx) {
+            #include "recv.inc"
+            auto off=reinterpret_cast<uintptr_t>(recv_count_ptr)-buffer;
+            assert(off==kWorkspace.expert_recv_count.offset+4*(128*src_rank_idx+local_expert_idx));
+            auto it=sent.find({dst,off});
+            assert(it!=sent.end());
+            auto [sender,value]=it->second;
+            assert(sender==(dst*48+local_expert_idx)/32);
+            assert(value==(layout::kCountArrivalBit | (local_expert_idx<6 ? 8u : 0u)));
+            empty+=value==layout::kCountArrivalBit;
+            bypass+=sender==0;
+            sent.erase(it);
+        }
+    }
+    assert(sent.empty() && bypass==256 && empty==2688);
+    std::printf("host_only words=3072 bypass=%u zero_count=%u count_offset=%llu\n",
+                bypass,empty,(unsigned long long)kWorkspace.expert_recv_count.offset);
+}

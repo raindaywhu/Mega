@@ -1,0 +1,74 @@
+"""Local EP8 metadata diagnostics. No collectives, launch, addresses or route dumps."""
+
+import struct
+
+
+def classify(*, dst, source, local_expert, core):
+    """Classify an existing non-LL line-412 observation in the B64 specialization."""
+    for value, limit in ((dst, 8), (source, 8), (local_expert, 48), (core, 32)):
+        if type(value) is not int or not 0 <= value < limit:
+            raise ValueError("invalid count timeout coordinate")
+    if local_expert % 32 != core:
+        raise ValueError("inconsistent receiver core")
+    sender = (48 * dst + local_expert) // 32
+    return {
+        "remote": source != dst,
+        "sender_waits_epoch": sender != 0,
+        "receiver_passed_local_epoch_wait": 0 < core < 12,
+    }
+
+
+def audit(model):
+    """Optional readback of a prepared Backbone40, before any rank launches.
+
+    Call on every rank outside timing, then vote collectively in the caller.
+    Does not read payloads, remote memory or UB. Never use after a device error.
+    """
+    import torch
+
+    rank = model.rank
+    if type(rank) is not int or not 0 <= rank < 8 or not model.ready or len(model.roots) not in (2, 40):
+        raise ValueError("expected prepared EP8 backbone")
+    if model.records.dtype != torch.uint8 or model.records.numel() % 40:
+        raise ValueError("bad record shape")
+    records = model.records.detach().cpu().reshape(40, -1)
+    spans = []
+    bindings = []
+    for buf, delta in model.roots:
+        base = buf.buffer.data_ptr()
+        size = buf.buffer.nbytes
+        peers = list(buf.handle.buffer_ptrs)
+        if (
+            size != 299892736
+            or len(peers) != 8
+            or peers[rank] != base
+            or any(type(p) is not int or p <= 0 or p % 32 or p + size > 1 << 64 for p in peers)
+        ):
+            raise ValueError("invalid POD root or peer table")
+        spans.extend((p, p + size) for p in peers)
+        if (
+            delta.dtype != torch.int64
+            or delta.shape != (8,)
+            or not delta.is_contiguous()
+            or delta.device != buf.buffer.device
+            or delta.data_ptr() % 32
+            or delta.detach().cpu().tolist() != [p - base for p in peers]
+        ):
+            raise ValueError("peer delta mismatch")
+        bindings.append((base, rank, delta.data_ptr()))
+    spans.sort()
+    if any(a[1] > b[0] for a, b in zip(spans[:-1], spans[1:], strict=True)):
+        raise ValueError("overlapping peer spans")
+    # SymBuffer is the first field of ExpertLayer. Ignore four padding bytes.
+    # Match the tuple at one consistent aligned position without assuming the
+    # byte size of the preceding AttentionPair in the candidate binary.
+    sym = struct.Struct("<QI4xQ")
+    offset = None
+    for layer, row in enumerate(records):
+        data = bytes(row.tolist())
+        expected = bindings[layer % len(bindings)]
+        hits = [i for i in range(0, len(data) - sym.size + 1, 8) if sym.unpack_from(data, i) == expected]
+        if len(hits) != 1 or (offset is not None and hits[0] != offset):
+            raise ValueError("ambiguous or inconsistent packed SymBuffer")
+        offset = hits[0]
+    return {"roots": len(bindings), "peer_deltas": len(spans), "records": 40}
