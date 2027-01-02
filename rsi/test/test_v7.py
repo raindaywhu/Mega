@@ -77,8 +77,9 @@ def test_device_provenance_v7():
 
 
 def test_v7_preflight_does_not_accept_v6_receipt(monkeypatch, tmp_path):
-    def call(args, *_):
+    def call(args, *_, limit):
         assert args[1] == "tests/target40/v7.py"
+        assert limit is None
         return 0, "DEV_RESULT=" + json.dumps(
             dict(cases=count, negative_control=True, evidence={"stage": "v7"})
         )

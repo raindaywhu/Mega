@@ -106,11 +106,12 @@ def test_remote_uses_fixed_checker_and_refuses_bad_layers(monkeypatch, tmp_path,
 
     seeds = []
 
-    def mock_call(args, cwd, wait):
+    def mock_call(args, cwd, wait, limit=3500):
         if args[0].endswith("bisheng"):
             (cwd / args[-1]).write_bytes(b"mock binary")
             return 0, ""
         assert args[1] == "_rsi_l2_l3.py"
+        assert limit is None
         seeds.append(int(args[3]))
         assert (cwd / args[1]).read_text() == "sealed"
         return 0, "DEV_RESULT=" + json.dumps(

@@ -174,6 +174,49 @@ def test_rms_independent_oracle():
         torch.set_num_threads(old)
 
 
+def test_ep8_early_fault_blocks_resume(tmp_path, fake_bundle, monkeypatch):
+    import remote
+
+    mission = loop.load(ROOT / "mission.json")
+    a = SimpleNamespace(
+        state=tmp_path,
+        upstream=fake_bundle,
+        device=0,
+        reserved_ep8=True,
+        local=False,
+        env="",
+        repo="/test",
+        ssh="fake",
+        confirm_idle=False,
+        rounds=1,
+        deadline=time.time() + 60,
+        service_judge="",
+        service_sha256="",
+        target=None,
+    )
+
+    def fake_remote(a, m, mode, dev, **kw):
+        if mode == "snapshot":
+            return dict(status="SNAPSHOT", files={})
+        if mode == "probe":
+            return dict(status="READY")
+        assert mode == "preflight"
+        with mock.patch.object(remote.sp, "Popen") as proc:
+            proc.return_value.returncode = 1
+            proc.return_value.communicate.return_value = (b"error=507014\n" + b"x" * 14000, None)
+            return remote.backbone_smoke(tmp_path)
+
+    monkeypatch.setattr(loop, "remote", fake_remote)
+    monkeypatch.setattr(loop, "ask", lambda *_: pytest.fail("device failure must precede repair"))
+    loop.run(a, mission)
+    saved = loop.load(tmp_path / "state.json")
+    assert saved["status"] == "NPU_RUNTIME_ERROR" and saved["unsafe"] is True
+    assert saved["pending"] is None and saved["round"] == 0 and "507014" in saved["feedback"]
+    monkeypatch.setattr(loop, "remote", lambda *_: pytest.fail("no probe before health check"))
+    with pytest.raises(RuntimeError, match="health check"):
+        loop.run(a, mission)
+
+
 @pytest.mark.parametrize("target", [115, None])
 def test_default_mission_continues_from_l2_l3(tmp_path, target, fake_bundle):
     mission = loop.load(ROOT / "mission.json")

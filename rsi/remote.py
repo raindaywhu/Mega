@@ -8,6 +8,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess as sp
@@ -26,7 +27,34 @@ def call(args, cwd, wait=90, limit=3500):
             os.killpg(p.pid, signal.SIGKILL)
         p.communicate()
         raise TimeoutError("timeout in " + str(args[0])) from None
-    return p.returncode, data.decode("utf-8", "replace")[-limit:]
+    text = data.decode("utf-8", "replace")
+    return p.returncode, text if limit is None else text[-limit:]
+
+
+# This worker is shipped as one file. Keep hard signals consistent with the
+# offline handoff reader, but exclude decimal metrics as well as hex digests.
+_DEVICE_FAULT = re.compile(
+    r"(?<![0-9a-f.])50701[14](?![0-9a-f]|\.\d)"
+    r"|(?:ai ?core|hccl|npu|watchdog) timeout|device task exception|sigsegv|sigkill",
+    re.I | re.ASCII,
+)
+_EP8_TAIL = re.compile(r"watchdog|timed out", re.I | re.ASCII)
+
+
+def device_call(args, cwd, wait, limit=3500, *, ep8=False):
+    # A rank can fail long before torchrun prints the other ranks' tracebacks.
+    # Scan before clipping. Only the bounded tail and a fixed signal survive.
+    rc, output = call(args, cwd, wait, limit=None)
+    tail = output[-limit:]
+    match = _DEVICE_FAULT.search(output)
+    if ep8 and not match:
+        # Keep the legacy broad checks local to the tail. Watchdog startup
+        # messages earlier in a successful run are not evidence of a timeout.
+        match = _EP8_TAIL.search(tail)
+    if match or rc < 0:
+        reason = match[0].lower() if match else f"signal {-rc}"
+        return rc, (tail + "\nNPU fault=" + reason)[-limit:], True
+    return rc, tail, False
 
 
 def device_lock(stack, device):
@@ -161,10 +189,12 @@ def inventory(manifest=None):
 
 def edge_check(d, device):
     try:
-        rc, log = call([sys.executable, "-m", "mega.check_reuse", "--device", str(device)], d, 150)
+        rc, log, fault = device_call(
+            [sys.executable, "-m", "mega.check_reuse", "--device", str(device)], d, 150
+        )
     except TimeoutError:
         return dict(status="NPU_TIMEOUT", detail="flash_wo_b64 diagnostic")
-    if rc < 0 or any(x in log.lower() for x in ("507011", "aicore timeout", "device task exception")):
+    if fault:
         return dict(status="NPU_RUNTIME_ERROR", detail=log[-1500:])
     lines = [s for s in log.splitlines() if s.startswith("REUSE_RESULT=")]
     if not rc and len(lines) == 1:
@@ -179,10 +209,10 @@ def pair_check(d, device, stage):
     if stage == "v7":
         args = [sys.executable, "tests/target40/v7.py", str(device)]
     try:
-        rc, log = call(args, d, 180)
+        rc, log, fault = device_call(args, d, 180)
     except TimeoutError:
         return dict(status="NPU_TIMEOUT", detail=stage)
-    if rc < 0 or any(x in log.lower() for x in ("507011", "aicore timeout", "device task exception")):
+    if fault:
         return dict(status="NPU_RUNTIME_ERROR", detail=dict(stage=stage, error=log[-1500:]))
     lines = [line for line in log.splitlines() if line.startswith("DEV_RESULT=")]
     if not rc and len(lines) == 1:
@@ -228,21 +258,8 @@ def backbone_smoke(d):
         str(folder),
     ]
     try:
-        rc, log = call(args, d, 1800, limit=12000)
-        if rc < 0 or any(
-            s in log.lower()
-            for s in (
-                "507011",
-                "aicore timeout",
-                "device task exception",
-                "hccl timeout",
-                "watchdog",
-                "timed out",
-                "sigsegv",
-                "sigkill",
-                "npu timeout",
-            )
-        ):
+        rc, log, fault = device_call(args, d, 1800, limit=12000, ep8=True)
+        if fault:
             return dict(status="NPU_RUNTIME_ERROR", detail=log)
         if rc:
             return dict(status="DEV_FAIL", detail=log)
@@ -392,16 +409,16 @@ def develop(req, d, root, stack):
         if cross:
             test = "_rsi_l2_l3.py"
         try:
-            rc, log = call(
+            rc, log, fault = device_call(
                 [sys.executable, test, str(device), str(seed), *([name] if cross else [])],
                 d,
                 150,
             )
         except TimeoutError:
             return dict(status="NPU_TIMEOUT", detail=name)
-        reports = [s[len(marker) :] for s in log.splitlines() if s.startswith(marker)]
-        if rc < 0 or any(e in log for e in ("507011", "aicore timeout", "device task exception")):
+        if fault:
             return dict(status="NPU_RUNTIME_ERROR", detail=log[-1000:])
+        reports = [s[len(marker) :] for s in log.splitlines() if s.startswith(marker)]
         if rc or len(reports) != 1:
             return dict(status="DEV_FAIL", detail={"stage": name, "test_seed": seed, "error": log[-2000:]})
         try:
