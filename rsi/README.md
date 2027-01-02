@@ -10,6 +10,8 @@
 
 ## 给本地 Agent 的入口
 
+本地总控按[交接指令](START.md)在 [Mega Issue #1](https://github.com/raindaywhu/Mega/issues/1) 回传允许公开的实测摘要，先报首次合编和 EP8 结果。每轮查看新增复核建议并引用原评论。无人回复时继续已授权实验。loop.py 自身不会发送 GitHub 评论。使用旧版固定工作树续跑时，可单独阅读新版指令并注明实际测试 SHA。
+
 先读[交接指令](START.md)，在本地终端执行。只需本地有已配置的 Claude CLI、Python 3.10+、Git、OpenSSH。Linux 服务器需要已授权的非交互 SSH、Git、Python 3.10+、g++、CANN、torch 和 torch_npu。只在获准执行生成代码的隔离测试环境运行，使用低权限账号和指定的测试卡。控制器会把源码和诊断摘要交给本地 CLI 配置的模型，确认它们允许交给该服务。不要提供个人目录、令牌、生产数据或凭证。临时目录、工具限制和文件白名单均无法隔离运行中的 C++ 和 Python。
 
 1. 本地和服务器都获取同一版 Mega。优先从干净的 main 执行 `git pull --ff-only origin main`。如有未提交工作或其他分支，使用独立 clone 或 worktree。服务器仓库包含本地完整提交 SHA 即可，控制器用 git archive 取出快照，不切换服务器工作树。Windows 本地建议用较短路径。
